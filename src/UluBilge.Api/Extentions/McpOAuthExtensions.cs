@@ -203,7 +203,9 @@ namespace UluBilge.Api.Extentions
                     return OAuthError("invalid_client", "İstemci kayıtlı değil veya devre dışı.");
                 }
 
-                if (form["resource"] != resource)
+                if (form.TryGetValue("resource", out var requestedResource)
+                    && !string.IsNullOrEmpty(requestedResource)
+                    && requestedResource != resource)
                 {
                     return OAuthError("invalid_target", "İstenen kaynak bu MCP sunucusuna ait değil.");
                 }
@@ -382,7 +384,9 @@ namespace UluBilge.Api.Extentions
 
                 IResult LoginForm(string? error = null, int status = 200)
                 {
-                    context.Response.Headers.ContentSecurityPolicy = $"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self' {new Uri(redirectUri).GetLeftPart(UriPartial.Authority)}; frame-ancestors 'none'; base-uri 'none'";
+                    var allowedAuthority = new Uri(redirectUri).GetLeftPart(UriPartial.Authority);
+                    context.Response.Headers.ContentSecurityPolicy =
+                        $"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self' {allowedAuthority} https://*.openai.com https://openai.com https://*.chatgpt.com; frame-ancestors 'none'; base-uri 'none'";
                     context.Response.Headers["Referrer-Policy"] = "no-referrer";
                     context.Response.Headers.XContentTypeOptions = "nosniff";
                     var csrf = antiforgery.GetAndStoreTokens(context);
