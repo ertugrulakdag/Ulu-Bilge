@@ -1,7 +1,7 @@
 using System.ComponentModel.DataAnnotations;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Data.SqlClient;
+using Npgsql;
 using UluBilge.Core.Exceptions;
 
 namespace UluBilge.Api.Exceptions
@@ -17,8 +17,8 @@ namespace UluBilge.Api.Exceptions
                 UnauthorizedException unauthorized => (StatusCodes.Status401Unauthorized, "Yetkisiz erişim veya kimlik doğrulama başarısız", unauthorized.Message),
                 CustomException customEx => (StatusCodes.Status422UnprocessableEntity, "İşlem gerçekleştirilemedi", customEx.Message),
                 CommitException commitEx => (466, "İşlem reddedildi, veri kaydedildi.", commitEx.Message),
-                SqlException { Number: 2601 or 2627 } => (StatusCodes.Status409Conflict, "Kayıt zaten var", "Bu bölge numarasıyla bir kayıt zaten bulunuyor."),
-                SqlException { Number: 547 } => (StatusCodes.Status409Conflict, "İlişkili kayıt var", "Bölge kaydı, ilişkili Territories kayıtları nedeniyle silinemiyor."),
+                PostgresException { SqlState: PostgresErrorCodes.UniqueViolation } => (StatusCodes.Status409Conflict, "Kayıt zaten var", "Bu bölge numarasıyla bir kayıt zaten bulunuyor."),
+                PostgresException { SqlState: PostgresErrorCodes.ForeignKeyViolation } => (StatusCodes.Status409Conflict, "İlişkili kayıt var", "Bölge kaydı, ilişkili Territories kayıtları nedeniyle silinemiyor."),
                 _ => (StatusCodes.Status500InternalServerError, "İşlem tamamlanamadı", "Beklenmeyen bir hata oluştu.")
             };
 

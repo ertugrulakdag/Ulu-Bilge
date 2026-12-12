@@ -10,7 +10,7 @@ namespace UluBilge.Data.Repository
         {
             string sql = @"SELECT Id, UserName, NormalizedUserName, PasswordHash, Email, EmailConfirmed,
             AccessFailedCount, LockoutEndUtc, SecurityStamp, RoleEnum,CreatedAtUtc, UpdatedAtUtc, LastLoginAtUtc, IsActive
-            FROM dbo.Users WITH (UPDLOCK, ROWLOCK) WHERE NormalizedUserName = @NormalizedUserName;";
+            FROM public.Users WHERE NormalizedUserName = @NormalizedUserName FOR UPDATE;";
             return unitOfWork.Connection.QuerySingleOrDefaultAsync<User>(new CommandDefinition(sql, new { NormalizedUserName = normalizedUserName }, unitOfWork.Transaction, cancellationToken: ct));
         }
 
@@ -18,7 +18,7 @@ namespace UluBilge.Data.Repository
         {
             string sql = @"SELECT Id, UserName, NormalizedUserName, PasswordHash, Email, EmailConfirmed,
             AccessFailedCount, LockoutEndUtc, SecurityStamp, RoleEnum,CreatedAtUtc, UpdatedAtUtc, LastLoginAtUtc, IsActive
-            FROM dbo.Users WITH (UPDLOCK, ROWLOCK) WHERE Id = @UserId;";
+            FROM public.Users WHERE Id = @UserId FOR UPDATE;";
 
             return unitOfWork.Connection.QuerySingleOrDefaultAsync<User>(new CommandDefinition(sql, new { UserId = userId }, unitOfWork.Transaction, cancellationToken: ct));
         }
@@ -29,7 +29,7 @@ namespace UluBilge.Data.Repository
                 SELECT Id, UserName, NormalizedUserName, PasswordHash, Email, EmailConfirmed,
                        AccessFailedCount, LockoutEndUtc, SecurityStamp, RoleEnum,
                        CreatedAtUtc, UpdatedAtUtc, LastLoginAtUtc, IsActive
-                FROM dbo.Users
+                FROM public.Users
                 WHERE Id = @UserId;";
             return unitOfWork.Connection.QuerySingleOrDefaultAsync<User>(new CommandDefinition(sql, new { UserId = userId }, unitOfWork.Transaction, cancellationToken: ct));
         }
@@ -37,7 +37,7 @@ namespace UluBilge.Data.Repository
         public async Task RecordFailedLoginAsync(int userId, int accessFailedCount, DateTime? lockoutEndUtc, DateTime now, CancellationToken ct = default)
         {
             const string sql = @"
-                UPDATE dbo.Users
+                UPDATE public.Users
                 SET AccessFailedCount = @AccessFailedCount, LockoutEndUtc = @LockoutEndUtc, UpdatedAtUtc = @Now
                 WHERE Id = @UserId;";
             await unitOfWork.Connection.ExecuteAsync(new CommandDefinition(sql,
@@ -48,7 +48,7 @@ namespace UluBilge.Data.Repository
         public async Task RecordSuccessfulLoginAsync(User user, DateTime now, CancellationToken ct = default)
         {
             const string sql = @"
-                UPDATE dbo.Users
+                UPDATE public.Users
                 SET AccessFailedCount = 0, LockoutEndUtc = NULL, PasswordHash = @PasswordHash,
                     LastLoginAtUtc = @Now, UpdatedAtUtc = @Now
                 WHERE Id = @Id;";

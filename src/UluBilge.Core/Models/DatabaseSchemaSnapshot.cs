@@ -28,10 +28,10 @@ namespace UluBilge.Core.Models
         public required bool IsNullable { get; init; }
         public int? PrimaryKeyOrder { get; init; }
 
-        // SQL Server metadata uzunluğu bayt cinsindendir; -1, MAX anlamına gelir.
+        // Metinlerde karakter sınırı; sınırsız veya uygulanamayan tiplerde -1.
         public required int MaxLength { get; init; }
-        public required byte Precision { get; init; }
-        public required byte Scale { get; init; }
+        public required int Precision { get; init; }
+        public required int Scale { get; init; }
     }
 
     public sealed record DatabaseForeignKeySchema

@@ -11,7 +11,7 @@ namespace UluBilge.Data.Repository
         {
             const string sql = @"
             SELECT RegionID AS RegionId, RTRIM(RegionDescription) AS RegionDescription
-            FROM dbo.Region
+            FROM public.Region
             WHERE RegionID = @RegionId;";
 
             return unitOfWork.Connection.QuerySingleOrDefaultAsync<Region>(new CommandDefinition(sql, new { RegionId = regionId }, unitOfWork.Transaction, cancellationToken: ct));
@@ -23,11 +23,11 @@ namespace UluBilge.Data.Repository
             ArgumentOutOfRangeException.ThrowIfLessThan(pageSize, 1);
 
             const string sql = @"
-            SELECT COUNT(*) FROM dbo.Region;
+            SELECT CAST(COUNT(*) AS integer) FROM public.Region;
             SELECT RegionID AS RegionId, RTRIM(RegionDescription) AS RegionDescription
-            FROM dbo.Region
+            FROM public.Region
             ORDER BY RegionID
-            OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY;";
+            LIMIT @PageSize OFFSET @Offset;";
 
             var parameters = new { Offset = ((long)pageNumber - 1) * pageSize, PageSize = pageSize };
             await using var reader = await unitOfWork.Connection.QueryMultipleAsync(
@@ -47,7 +47,7 @@ namespace UluBilge.Data.Repository
         public Task<int> InsertAsync(Region region, CancellationToken ct = default)
         {
             ArgumentNullException.ThrowIfNull(region);
-            const string sql = "INSERT INTO dbo.Region (RegionID, RegionDescription) VALUES (@RegionId, @RegionDescription);";
+            const string sql = "INSERT INTO public.Region (RegionID, RegionDescription) VALUES (@RegionId, @RegionDescription);";
             return ExecuteWriteAsync(sql, new { region.RegionId, region.RegionDescription }, ct);
         }
 
@@ -55,14 +55,14 @@ namespace UluBilge.Data.Repository
         {
             ArgumentNullException.ThrowIfNull(region);
             const string sql = @"
-            UPDATE dbo.Region
+            UPDATE public.Region
             SET RegionDescription = @RegionDescription
             WHERE RegionID = @RegionId;";
 
             return ExecuteWriteAsync(sql, new { region.RegionId, region.RegionDescription }, ct);
         }
 
-        public Task<int> DeleteAsync(int regionId, CancellationToken ct = default) => ExecuteWriteAsync("DELETE FROM dbo.Region WHERE RegionID = @RegionId;", new { RegionId = regionId }, ct);
+        public Task<int> DeleteAsync(int regionId, CancellationToken ct = default) => ExecuteWriteAsync("DELETE FROM public.Region WHERE RegionID = @RegionId;", new { RegionId = regionId }, ct);
 
         private Task<int> ExecuteWriteAsync(string sql, object parameters, CancellationToken ct)
         {

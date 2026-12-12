@@ -41,8 +41,8 @@ public sealed class FoodMcpTests
         builder.Logging.ClearProviders();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["ConnectionStrings:ReadConnection"] = "Server=unused;Database=unused",
-            ["ConnectionStrings:WriteConnection"] = "Server=unused;Database=unused",
+            ["ConnectionStrings:ReadConnection"] = "Host=unused;Database=unused",
+            ["ConnectionStrings:WriteConnection"] = "Host=unused;Database=unused",
             ["Jwt:Issuer"] = "FoodTests", ["Jwt:Audience"] = "FoodTests.Rest",
             ["Jwt:SigningKeyBase64"] = Convert.ToBase64String(key.Key), ["OAuth:ServerUrl"] = ServerUrl
         });

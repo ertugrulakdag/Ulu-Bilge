@@ -1,4 +1,5 @@
 using Dapper;
+using System.Data;
 using UluBilge.Core.Models;
 using UluBilge.Data.Abstract;
 
@@ -18,27 +19,22 @@ namespace UluBilge.Data.Repository
         public async Task<IReadOnlyList<ProductSalesReportItem>> GetProductSalesAsync(int? year, int topCount, CancellationToken ct = default)
         { 
             const string sql = @"
-            SELECT TOP (@TopCount)
+            SELECT
                 p.ProductID AS ProductId,
                 p.ProductName,
-                SUM(CAST(od.Quantity AS bigint)) AS TotalQuantity,
-                COUNT(*) AS OrderCount,
+                CAST(SUM(CAST(od.Quantity AS bigint)) AS bigint) AS TotalQuantity,
+                CAST(COUNT(*) AS integer) AS OrderCount,
                 CAST(SUM(CAST(od.UnitPrice AS decimal(19, 4)) * od.Quantity
                     * (1 - CAST(od.Discount AS decimal(9, 6)))) AS decimal(19, 2)) AS NetSales
-            FROM dbo.[Order Details] od
-            INNER JOIN dbo.Orders o ON o.OrderID = od.OrderID
-            INNER JOIN dbo.Products p ON p.ProductID = od.ProductID
-            WHERE (@StartDate IS NULL OR o.OrderDate >= @StartDate)
-                AND (@EndDate IS NULL OR o.OrderDate < @EndDate)
+            FROM public.order_details od
+            INNER JOIN public.Orders o ON o.OrderID = od.OrderID
+            INNER JOIN public.Products p ON p.ProductID = od.ProductID
+            WHERE (CAST(@StartDate AS timestamp) IS NULL OR o.OrderDate >= @StartDate)
+                AND (CAST(@EndDate AS timestamp) IS NULL OR o.OrderDate < @EndDate)
             GROUP BY p.ProductID, p.ProductName
-            ORDER BY NetSales DESC, p.ProductID;";
+            ORDER BY NetSales DESC, p.ProductID LIMIT @TopCount;";
 
-            var parameters = new
-            {
-                TopCount = topCount,
-                StartDate = year.HasValue ? new DateTime(year.Value, 1, 1) : (DateTime?)null,
-                EndDate = year.HasValue && year.Value < 9999 ? new DateTime(year.Value + 1, 1, 1) : (DateTime?)null
-            };
+            var parameters = CreateSalesParameters(year, topCount);
 
             var data = await unitOfWork.Connection.QueryAsync<ProductSalesReportItem>(new CommandDefinition(sql, parameters, unitOfWork.Transaction, cancellationToken: ct));
             return data.AsList();
@@ -54,27 +50,22 @@ namespace UluBilge.Data.Repository
         public async Task<IReadOnlyList<CustomerSalesReportItem>> GetCustomerSalesAsync(int? year, int topCount, CancellationToken ct = default)
         {
             const string sql = @"
-            SELECT TOP (@TopCount)
+            SELECT
                 c.CustomerID AS CustomerId,
                 c.CompanyName,
-                SUM(CAST(od.Quantity AS bigint)) AS TotalQuantity,
-                COUNT(DISTINCT o.OrderID) AS OrderCount,
+                CAST(SUM(CAST(od.Quantity AS bigint)) AS bigint) AS TotalQuantity,
+                CAST(COUNT(DISTINCT o.OrderID) AS integer) AS OrderCount,
                 CAST(SUM(CAST(od.UnitPrice AS decimal(19, 4)) * od.Quantity
                     * (1 - CAST(od.Discount AS decimal(9, 6)))) AS decimal(19, 2)) AS NetSales
-            FROM dbo.[Order Details] od
-            INNER JOIN dbo.Orders o ON o.OrderID = od.OrderID
-            INNER JOIN dbo.Customers c ON c.CustomerID = o.CustomerID
-            WHERE (@StartDate IS NULL OR o.OrderDate >= @StartDate)
-                AND (@EndDate IS NULL OR o.OrderDate < @EndDate)
+            FROM public.order_details od
+            INNER JOIN public.Orders o ON o.OrderID = od.OrderID
+            INNER JOIN public.Customers c ON c.CustomerID = o.CustomerID
+            WHERE (CAST(@StartDate AS timestamp) IS NULL OR o.OrderDate >= @StartDate)
+                AND (CAST(@EndDate AS timestamp) IS NULL OR o.OrderDate < @EndDate)
             GROUP BY c.CustomerID, c.CompanyName
-            ORDER BY NetSales DESC, c.CustomerID;";
+            ORDER BY NetSales DESC, c.CustomerID LIMIT @TopCount;";
 
-            var parameters = new
-            {
-                TopCount = topCount,
-                StartDate = year.HasValue ? new DateTime(year.Value, 1, 1) : (DateTime?)null,
-                EndDate = year.HasValue && year.Value < 9999 ? new DateTime(year.Value + 1, 1, 1) : (DateTime?)null
-            };
+            var parameters = CreateSalesParameters(year, topCount);
 
             var data = await unitOfWork.Connection.QueryAsync<CustomerSalesReportItem>(new CommandDefinition(sql, parameters, unitOfWork.Transaction, cancellationToken: ct));
             return data.AsList();
@@ -90,31 +81,36 @@ namespace UluBilge.Data.Repository
         public async Task<IReadOnlyList<EmployeeSalesReportItem>> GetEmployeeSalesAsync(int? year, int topCount, CancellationToken ct = default)
         {
             const string sql = @"
-            SELECT TOP (@TopCount)
+            SELECT
                 e.EmployeeID AS EmployeeId,
                 e.FirstName,
                 e.LastName,
-                SUM(CAST(od.Quantity AS bigint)) AS TotalQuantity,
-                COUNT(DISTINCT o.OrderID) AS OrderCount,
+                CAST(SUM(CAST(od.Quantity AS bigint)) AS bigint) AS TotalQuantity,
+                CAST(COUNT(DISTINCT o.OrderID) AS integer) AS OrderCount,
                 CAST(SUM(CAST(od.UnitPrice AS decimal(19, 4)) * od.Quantity
                     * (1 - CAST(od.Discount AS decimal(9, 6)))) AS decimal(19, 2)) AS NetSales
-            FROM dbo.[Order Details] od
-            INNER JOIN dbo.Orders o ON o.OrderID = od.OrderID
-            INNER JOIN dbo.Employees e ON e.EmployeeID = o.EmployeeID
-            WHERE (@StartDate IS NULL OR o.OrderDate >= @StartDate)
-                AND (@EndDate IS NULL OR o.OrderDate < @EndDate)
+            FROM public.order_details od
+            INNER JOIN public.Orders o ON o.OrderID = od.OrderID
+            INNER JOIN public.Employees e ON e.EmployeeID = o.EmployeeID
+            WHERE (CAST(@StartDate AS timestamp) IS NULL OR o.OrderDate >= @StartDate)
+                AND (CAST(@EndDate AS timestamp) IS NULL OR o.OrderDate < @EndDate)
             GROUP BY e.EmployeeID, e.FirstName, e.LastName
-            ORDER BY NetSales DESC, e.EmployeeID;";
+            ORDER BY NetSales DESC, e.EmployeeID LIMIT @TopCount;";
 
-            var parameters = new
-            {
-                TopCount = topCount,
-                StartDate = year.HasValue ? new DateTime(year.Value, 1, 1) : (DateTime?)null,
-                EndDate = year.HasValue && year.Value < 9999 ? new DateTime(year.Value + 1, 1, 1) : (DateTime?)null
-            };
+            var parameters = CreateSalesParameters(year, topCount);
 
             var data = await unitOfWork.Connection.QueryAsync<EmployeeSalesReportItem>(new CommandDefinition(sql, parameters, unitOfWork.Transaction, cancellationToken: ct));
             return data.AsList();
+        }
+
+        private static DynamicParameters CreateSalesParameters(int? year, int topCount)
+        {
+            var parameters = new DynamicParameters();
+            parameters.Add("TopCount", topCount, DbType.Int32);
+            // Northwind sipariş tarihleri saat dilimi taşımayan tarihsel değerlerdir.
+            parameters.Add("StartDate", year.HasValue ? new DateTime(year.Value, 1, 1) : (DateTime?)null, DbType.DateTime2);
+            parameters.Add("EndDate", year.HasValue && year.Value < 9999 ? new DateTime(year.Value + 1, 1, 1) : (DateTime?)null, DbType.DateTime2);
+            return parameters;
         }
     }
 }

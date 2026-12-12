@@ -1,6 +1,6 @@
 using System.Data.Common;
 using System.Runtime.ExceptionServices; // Hatayi ozgun cagrilma iziyle yeniden firlatmak icin kullanilir.
-using Microsoft.Data.SqlClient;
+using Npgsql;
 using Microsoft.Extensions.Logging;
 using UluBilge.Core.Exceptions; // Commit gerektiren hatayi CommitException turunden tanimak icin kullanilir.
 using UluBilge.Data.Abstract;
@@ -37,13 +37,19 @@ namespace UluBilge.Data.Database
 
             try
             {
-                await using var connection = new SqlConnection(isCommand ? settings.WriteConnection : settings.ReadConnection);
+                await using var connection = new NpgsqlConnection(isCommand ? settings.WriteConnection : settings.ReadConnection);
                 await connection.OpenAsync(cancellationToken);
                 _connection = connection;
 
                 if (!isCommand)
                 {
-                    return await action(cancellationToken);
+                    await using var readTransaction = await connection.BeginTransactionAsync(cancellationToken);
+                    _transaction = readTransaction;
+                    await using var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, readTransaction);
+                    await readOnly.ExecuteNonQueryAsync(cancellationToken);
+                    var queryResult = await action(cancellationToken);
+                    await readTransaction.RollbackAsync(CancellationToken.None);
+                    return queryResult;
                 }
 
                 await using var transaction = await connection.BeginTransactionAsync(cancellationToken);

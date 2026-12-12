@@ -7,7 +7,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using Microsoft.Data.SqlClient;
+using Npgsql;
 using UluBilge.Core.Models;
 using UluBilge.Data.Abstract;
 using UluBilge.Data.Database;
@@ -61,6 +61,16 @@ namespace UluBilge.Data.Repository
             }
 
             sqlValidator.Validate(sql, names, schema);
+            await using (var timeoutCommand = unitOfWork.Connection.CreateCommand())
+            {
+                timeoutCommand.Transaction = unitOfWork.Transaction;
+                timeoutCommand.CommandText = "SELECT pg_catalog.set_config('statement_timeout', @Timeout, true)";
+                var timeout = timeoutCommand.CreateParameter();
+                timeout.ParameterName = "Timeout";
+                timeout.Value = (options.TimeoutSeconds * 1000).ToString(CultureInfo.InvariantCulture);
+                timeoutCommand.Parameters.Add(timeout);
+                await timeoutCommand.ExecuteNonQueryAsync(ct);
+            }
             var requestToken = ct;
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadline.CancelAfter(TimeSpan.FromSeconds(options.TimeoutSeconds));
@@ -125,14 +135,14 @@ namespace UluBilge.Data.Repository
                         }
                         var type = reader.GetFieldType(ordinal);
                         if (string.Equals(reader.GetDataTypeName(ordinal), "xml", StringComparison.OrdinalIgnoreCase))
-                            throw new ValidationException("XML sütunlarını CAST(... AS nvarchar(max)) ile metne dönüştürün.");
+                            throw new ValidationException("XML sütunlarını CAST(... AS text) ile metne dönüştürün.");
                         // Uzunluğu önceden bilinmeyen LOB akışlarını da kalan bütçede oku.
                         object? value;
                         if (type == typeof(string))
                         {
                             value = await ReadTextAsync(reader, ordinal, remainingBytes - 2, ct);
                         }
-                        else if (type == typeof(byte[]) && columns[ordinal].DataType is not ("timestamp" or "rowversion"))
+                        else if (type == typeof(byte[]))
                         {
                             value = await ReadBinaryAsync(reader, ordinal, (remainingBytes - 2) / 4 * 3, ct);
                         }
@@ -145,7 +155,7 @@ namespace UluBilge.Data.Repository
                             truncated = true;
                             break;
                         }
-                        if (value is not (string or byte[] or bool or byte or short or int or long or decimal or float or double or DateTime or DateTimeOffset or TimeSpan or Guid))
+                        if (value is not (string or byte[] or bool or byte or short or int or long or decimal or float or double or DateTime or DateTimeOffset or DateOnly or TimeOnly or TimeSpan or Guid))
                         {
                             throw new ValidationException("Raporun desteklenmeyen sütun tipini CAST ile metin veya sayıya dönüştürün.");
                         }
@@ -182,20 +192,27 @@ namespace UluBilge.Data.Repository
             {
                 throw new ValidationException("Rapor sorgusu süre sınırını aştı. Filtreleri daraltın.");
             }
-            catch (SqlException exception)
+            catch (PostgresException exception)
             {
                 requestToken.ThrowIfCancellationRequested();
                 if (deadline.IsCancellationRequested)
                 {
                     throw new ValidationException("Rapor sorgusu süre sınırını aştı. Filtreleri daraltın.");
                 }
-                throw new ValidationException(exception.Number switch
+                throw new ValidationException(exception.SqlState switch
                 {
-                    -2 => "Rapor sorgusu süre sınırını aştı. Filtreleri daraltın.",
-                    207 or 208 or 209 or 4104 => "Sorgudaki tablo, sütun veya takma ad geçersiz. get_database_schema sonucuna göre sorguyu düzeltin.",
-                    229 or 230 => "ReadConnection hesabının bu raporu okuma yetkisi yok.",
+                    PostgresErrorCodes.QueryCanceled => "Rapor sorgusu süre sınırını aştı. Filtreleri daraltın.",
+                    PostgresErrorCodes.UndefinedColumn or PostgresErrorCodes.UndefinedTable or PostgresErrorCodes.AmbiguousColumn or PostgresErrorCodes.UndefinedObject => "Sorgudaki tablo, sütun veya takma ad geçersiz. get_database_schema sonucuna göre sorguyu düzeltin.",
+                    PostgresErrorCodes.InsufficientPrivilege or PostgresErrorCodes.ReadOnlySqlTransaction => "ReadConnection hesabının bu raporu okuma yetkisi yok.",
                     _ => "Rapor SQL'i çalıştırılamadı. Sütun tiplerini, ilişkileri ve parametreleri kontrol edin."
                 });
+            }
+            catch (NpgsqlException exception)
+            {
+                requestToken.ThrowIfCancellationRequested();
+                throw new ValidationException(deadline.IsCancellationRequested || exception.InnerException is TimeoutException
+                    ? "Rapor sorgusu süre sınırını aştı. Filtreleri daraltın."
+                    : "Rapor veritabanına bağlanılamadı. Bağlantıyı kontrol edin.");
             }
             catch (OverflowException)
             {
@@ -291,9 +308,9 @@ namespace UluBilge.Data.Repository
                     GenericReportParameterType.Decimal => parameter.Value.GetDecimal(),
                     GenericReportParameterType.Double => parameter.Value.GetDouble(),
                     GenericReportParameterType.Boolean => parameter.Value.GetBoolean(),
-                    GenericReportParameterType.Date => DateOnly.ParseExact(parameter.Value.GetString()!, "yyyy-MM-dd", CultureInfo.InvariantCulture).ToDateTime(TimeOnly.MinValue),
-                    GenericReportParameterType.DateTime => parameter.Value.GetDateTime(),
-                    GenericReportParameterType.DateTimeOffset => parameter.Value.GetDateTimeOffset(),
+                    GenericReportParameterType.Date => DateOnly.ParseExact(parameter.Value.GetString()!, "yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    GenericReportParameterType.DateTime => DateTime.SpecifyKind(parameter.Value.GetDateTime(), DateTimeKind.Unspecified),
+                    GenericReportParameterType.DateTimeOffset => parameter.Value.GetDateTimeOffset().ToUniversalTime(),
                     GenericReportParameterType.Guid => parameter.Value.GetGuid(),
                     _ => throw new ValidationException("Geçersiz SQL parametre tipi.")
                 };

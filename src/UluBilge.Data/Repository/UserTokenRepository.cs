@@ -1,5 +1,4 @@
 using Dapper;
-using System.Data.Common;
 using UluBilge.Core.Entities;
 using UluBilge.Data.Abstract;
 
@@ -7,32 +6,39 @@ namespace UluBilge.Data.Repository
 {
     public sealed class UserTokenRepository(IUnitOfWork unitOfWork) : IUserTokenRepository
     {
-        public Task<UserToken?> GetByTokenHashForUpdateAsync(byte[] tokenHash, CancellationToken ct = default)
+        public async Task<UserToken?> GetByTokenHashForUpdateAsync(byte[] tokenHash, CancellationToken ct = default)
         {
             // Kullanici kilidi once alinir ve transaction bitene kadar tutulur.
             // Ayni ailedeki farkli tokenlarla gelen yenileme/iptal istekleri de siralanir.
-            const string sql = @"
-                DECLARE @UserId int = (SELECT UserId FROM dbo.UserTokens WHERE TokenHash = @TokenHash);
-                SELECT @UserId = Id FROM dbo.Users WITH (UPDLOCK, ROWLOCK) WHERE Id = @UserId;
+            var transaction = unitOfWork.Transaction
+                ?? throw new InvalidOperationException("Refresh token kilidi etkin bir veritabanı transaction işlemi gerektirir.");
+            const string lockUserSql = @"
+                SELECT Id FROM public.Users
+                WHERE Id = (SELECT UserId FROM public.UserTokens WHERE TokenHash = @TokenHash)
+                FOR UPDATE;";
+            await unitOfWork.Connection.ExecuteAsync(new CommandDefinition(
+                lockUserSql, new { TokenHash = tokenHash }, transaction, cancellationToken: ct));
 
+            // Ayrı komut, kullanıcı kilidini beklerken tamamlanan yenilemelerin son durumunu okur.
+            const string sql = @"
                 SELECT Id, UserId, TokenHash, FamilyId, SecurityStamp, OAuthClientId, OAuthResource, OAuthScope,
                        CreatedAtUtc, ExpiresAtUtc,
                        ConsumedAtUtc, RevokedAtUtc, ReplacedByTokenId
-                FROM dbo.UserTokens WITH (UPDLOCK, ROWLOCK)
-                WHERE TokenHash = @TokenHash;";
+                FROM public.UserTokens
+                WHERE TokenHash = @TokenHash FOR UPDATE;";
 
-            return unitOfWork.Connection.QuerySingleOrDefaultAsync<UserToken>(new CommandDefinition(
-                sql, new { TokenHash = tokenHash }, unitOfWork.Transaction, cancellationToken: ct));
+            return await unitOfWork.Connection.QuerySingleOrDefaultAsync<UserToken>(new CommandDefinition(
+                sql, new { TokenHash = tokenHash }, transaction, cancellationToken: ct));
         }
 
         public Task<long> InsertAsync(UserToken token, CancellationToken ct = default)
         {
             const string sql = @"
-                INSERT INTO dbo.UserTokens
+                INSERT INTO public.UserTokens
                     (UserId, TokenHash, FamilyId, SecurityStamp, OAuthClientId, OAuthResource, OAuthScope, CreatedAtUtc, ExpiresAtUtc)
-                OUTPUT INSERTED.Id
                 VALUES
-                    (@UserId, @TokenHash, @FamilyId, @SecurityStamp, @OAuthClientId, @OAuthResource, @OAuthScope, @CreatedAtUtc, @ExpiresAtUtc);";
+                    (@UserId, @TokenHash, @FamilyId, @SecurityStamp, @OAuthClientId, @OAuthResource, @OAuthScope, @CreatedAtUtc, @ExpiresAtUtc)
+                RETURNING Id;";
 
             return unitOfWork.Connection.QuerySingleAsync<long>(new CommandDefinition(sql, token, unitOfWork.Transaction, cancellationToken: ct));
         }
@@ -40,7 +46,7 @@ namespace UluBilge.Data.Repository
         public async Task ConsumeAsync(long tokenId, long? replacedByTokenId, DateTime now, CancellationToken ct = default)
         {
             const string sql = @"
-                UPDATE dbo.UserTokens
+                UPDATE public.UserTokens
                 SET ConsumedAtUtc = @Now, ReplacedByTokenId = @ReplacedByTokenId
                 WHERE Id = @TokenId AND ConsumedAtUtc IS NULL AND RevokedAtUtc IS NULL AND ExpiresAtUtc > @Now;";
 
@@ -53,7 +59,7 @@ namespace UluBilge.Data.Repository
         public async Task RevokeFamilyAsync(Guid familyId, DateTime now, CancellationToken ct = default)
         {
             const string sql = @"
-                UPDATE dbo.UserTokens
+                UPDATE public.UserTokens
                 SET RevokedAtUtc = @Now
                 WHERE FamilyId = @FamilyId AND RevokedAtUtc IS NULL;";
 

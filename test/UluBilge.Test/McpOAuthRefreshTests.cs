@@ -10,13 +10,13 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.WebUtilities;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
+using Npgsql;
 using UluBilge.Api.Controllers;
 using UluBilge.Api.Extentions;
 using UluBilge.App.Authentication;
@@ -32,10 +32,10 @@ public sealed class McpOAuthRefreshTests
     private const string Resource = ServerUrl + "/mcp";
     private const string RedirectUri = "https://client.example.test/callback";
     private const string FullScope = "mcp:tools offline_access";
-    private readonly string databaseName = "UluBilgeOAuthTests_" + Guid.NewGuid().ToString("N");
+    private readonly string databaseName = "ulubilge_oauth_tests_" + Guid.NewGuid().ToString("N");
     private string repositoryRoot = null!;
     private string connectionString = null!;
-    private string masterConnectionString = null!;
+    private string adminConnectionString = null!;
     private bool databaseCreated;
     private TestHost host = null!;
     private string clientId = null!;
@@ -51,30 +51,28 @@ public sealed class McpOAuthRefreshTests
         var configuredConnection = Environment.GetEnvironmentVariable("ULUBILGE_TEST_CONNECTION")
             ?? configuration.GetConnectionString("WriteConnection")
             ?? throw new InvalidOperationException("ULUBILGE_TEST_CONNECTION veya WriteConnection gereklidir.");
-        var settings = new SqlConnectionStringBuilder(configuredConnection) { Pooling = false };
-        settings.InitialCatalog = "master";
-        masterConnectionString = settings.ConnectionString;
-        settings.InitialCatalog = databaseName;
+        var settings = new NpgsqlConnectionStringBuilder(configuredConnection) { Pooling = false };
+        settings.Database = "postgres";
+        adminConnectionString = settings.ConnectionString;
+        settings.Database = databaseName;
         connectionString = settings.ConnectionString;
 
         ValidateDatabaseName();
-        await using (var master = new SqlConnection(masterConnectionString))
+        await using (var admin = new NpgsqlConnection(adminConnectionString))
         {
-            await master.OpenAsync();
-            await master.ExecuteAsync($"CREATE DATABASE [{databaseName}];");
+            await admin.OpenAsync();
+            await admin.ExecuteAsync($"CREATE DATABASE \"{databaseName}\";");
             databaseCreated = true;
         }
 
-        await using var connection = new SqlConnection(connectionString);
+        await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         // The OAuth migration must also be safe to apply again.
         foreach (var migration in new[] { "20261029T1955_UsersAndUserTokens.sql", "20261030T1200_UserTokensOAuth.sql", "20261030T1200_UserTokensOAuth.sql",
             "20261031T0900_OAuthClients.sql", "20261031T0900_OAuthClients.sql" })
         {
             var script = await File.ReadAllTextAsync(Path.Combine(repositoryRoot, "src", "UluBilge.Migration", "Migrations", migration));
-            foreach (var batch in Regex.Split(script, @"^\s*GO\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase))
-                if (!string.IsNullOrWhiteSpace(batch))
-                    await connection.ExecuteAsync(batch);
+            await connection.ExecuteAsync(script);
         }
     }
 
@@ -82,11 +80,11 @@ public sealed class McpOAuthRefreshTests
     public async Task SetUp()
     {
         await ExecuteAsync("""
-            UPDATE dbo.UserTokens SET ReplacedByTokenId = NULL;
-            DELETE FROM dbo.UserTokens;
-            DELETE FROM dbo.OAuthClientRedirectUris;
-            DELETE FROM dbo.OAuthClients;
-            UPDATE dbo.Users SET IsActive = 1, RoleEnum = 1, SecurityStamp = NEWID(),
+            UPDATE public.UserTokens SET ReplacedByTokenId = NULL;
+            DELETE FROM public.UserTokens;
+            DELETE FROM public.OAuthClientRedirectUris;
+            DELETE FROM public.OAuthClients;
+            UPDATE public.Users SET IsActive = TRUE, RoleEnum = 1, SecurityStamp = gen_random_uuid(),
                 AccessFailedCount = 0, LockoutEndUtc = NULL;
             """);
         host = await CreateHostAsync();
@@ -108,9 +106,9 @@ public sealed class McpOAuthRefreshTests
             return;
 
         ValidateDatabaseName();
-        await using var master = new SqlConnection(masterConnectionString);
-        await master.OpenAsync();
-        await master.ExecuteAsync($"ALTER DATABASE [{databaseName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{databaseName}];");
+        await using var admin = new NpgsqlConnection(adminConnectionString);
+        await admin.OpenAsync();
+        await admin.ExecuteAsync($"DROP DATABASE \"{databaseName}\" WITH (FORCE);");
     }
 
     [Test]
@@ -130,13 +128,13 @@ public sealed class McpOAuthRefreshTests
             Assert.That(registration.GetProperty("token_endpoint_auth_method").GetString(), Is.EqualTo("none"));
         });
 
-        await using (var connection = new SqlConnection(connectionString))
+        await using (var connection = new NpgsqlConnection(connectionString))
         {
             var stored = await connection.QuerySingleAsync<PersistedClient>(
-                "SELECT ClientId, DisplayName, IsActive, CreatedAtUtc FROM dbo.OAuthClients WHERE ClientId = @ClientId;",
+                "SELECT ClientId, DisplayName, IsActive, CreatedAtUtc FROM public.OAuthClients WHERE ClientId = @ClientId;",
                 new { ClientId = registeredId });
             var redirects = await connection.QueryAsync<string>(
-                "SELECT RedirectUri FROM dbo.OAuthClientRedirectUris WHERE ClientId = @ClientId;", new { ClientId = registeredId });
+                "SELECT RedirectUri FROM public.OAuthClientRedirectUris WHERE ClientId = @ClientId;", new { ClientId = registeredId });
             Assert.Multiple(() =>
             {
                 Assert.That(stored.ClientId, Is.EqualTo(registeredId));
@@ -164,7 +162,7 @@ public sealed class McpOAuthRefreshTests
         var initial = await AuthorizeAsync(host.Client);
         var rejectedId = inactive ? clientId : "unknown-client";
         if (inactive)
-            await ExecuteAsync("UPDATE dbo.OAuthClients SET IsActive = 0 WHERE ClientId = @ClientId;", new { ClientId = clientId });
+            await ExecuteAsync("UPDATE public.OAuthClients SET IsActive = FALSE WHERE ClientId = @ClientId;", new { ClientId = clientId });
 
         using var authorize = await GetAuthorizationAsync(host.Client, rejectedId, RedirectUri);
         await AssertOAuthErrorAsync(authorize, "invalid_request");
@@ -221,19 +219,12 @@ public sealed class McpOAuthRefreshTests
     public async Task ConcurrentRegistration_EnforcesSharedActiveClientLimit_WithoutPartialRecords()
     {
         await ExecuteAsync("""
-            ;WITH SeededClients AS
-            (
-                SELECT 1 AS Number
-                UNION ALL
-                SELECT Number + 1 FROM SeededClients WHERE Number < 997
-            )
-            INSERT INTO dbo.OAuthClients (ClientId, DisplayName, IsActive)
-            SELECT CONCAT(N'seeded-', Number), N'Seeded client', 1 FROM SeededClients
-            OPTION (MAXRECURSION 0);
+            INSERT INTO public.OAuthClients (ClientId, DisplayName, IsActive)
+            SELECT CONCAT('seeded-', Number), 'Seeded client', TRUE FROM generate_series(1, 997) AS Number;
 
-            INSERT INTO dbo.OAuthClientRedirectUris (ClientId, RedirectUri)
-            SELECT ClientId, N'https://seeded.example.test/callback'
-            FROM dbo.OAuthClients WHERE ClientId LIKE N'seeded-%';
+            INSERT INTO public.OAuthClientRedirectUris (ClientId, RedirectUri)
+            SELECT ClientId, 'https://seeded.example.test/callback'
+            FROM public.OAuthClients WHERE ClientId LIKE 'seeded-%';
             """);
         await using var secondHost = await CreateHostAsync();
         var responses = await Task.WhenAll(
@@ -254,21 +245,21 @@ public sealed class McpOAuthRefreshTests
             });
             using var rejected = JsonDocument.Parse(await responses.Single(response => response.StatusCode == HttpStatusCode.ServiceUnavailable).Content.ReadAsStringAsync());
             Assert.That(rejected.RootElement.GetProperty("error").GetString(), Is.EqualTo("temporarily_unavailable"));
-            Assert.That(await ScalarAsync<int>("SELECT COUNT(*) FROM dbo.OAuthClients WHERE IsActive = 1;"), Is.EqualTo(1000));
-            Assert.That(await ScalarAsync<int>("SELECT COUNT(*) FROM dbo.OAuthClients WHERE DisplayName LIKE N'Concurrent registration %';"), Is.EqualTo(1));
+            Assert.That(await ScalarAsync<int>("SELECT COUNT(*) FROM public.OAuthClients WHERE IsActive = TRUE;"), Is.EqualTo(1000));
+            Assert.That(await ScalarAsync<int>("SELECT COUNT(*) FROM public.OAuthClients WHERE DisplayName LIKE 'Concurrent registration %';"), Is.EqualTo(1));
             Assert.That(await ScalarAsync<int>("""
-                SELECT COUNT(*) FROM dbo.OAuthClientRedirectUris
-                WHERE RedirectUri IN (N'https://concurrent.example.test/callback-a', N'https://concurrent.example.test/callback-b');
+                SELECT COUNT(*) FROM public.OAuthClientRedirectUris
+                WHERE RedirectUri IN ('https://concurrent.example.test/callback-a', 'https://concurrent.example.test/callback-b');
                 """), Is.EqualTo(1));
             Assert.That(await ScalarAsync<int>("""
-                SELECT COUNT(*) FROM dbo.OAuthClients AS client
-                WHERE NOT EXISTS (SELECT 1 FROM dbo.OAuthClientRedirectUris AS redirect WHERE redirect.ClientId = client.ClientId);
+                SELECT COUNT(*) FROM public.OAuthClients AS client
+                WHERE NOT EXISTS (SELECT 1 FROM public.OAuthClientRedirectUris AS redirect WHERE redirect.ClientId = client.ClientId);
                 """), Is.Zero);
 
-            await ExecuteAsync("UPDATE dbo.OAuthClients SET IsActive = 0 WHERE ClientId = @ClientId;", new { ClientId = clientId });
+            await ExecuteAsync("UPDATE public.OAuthClients SET IsActive = FALSE WHERE ClientId = @ClientId;", new { ClientId = clientId });
             await RegisterAsync(secondHost.Client, "Registration after deactivation", "https://concurrent.example.test/replacement");
-            var activeClients = await ScalarAsync<int>("SELECT COUNT(*) FROM dbo.OAuthClients WHERE IsActive = 1;");
-            var allClients = await ScalarAsync<int>("SELECT COUNT(*) FROM dbo.OAuthClients;");
+            var activeClients = await ScalarAsync<int>("SELECT COUNT(*) FROM public.OAuthClients WHERE IsActive = TRUE;");
+            var allClients = await ScalarAsync<int>("SELECT COUNT(*) FROM public.OAuthClients;");
             Assert.Multiple(() =>
             {
                 Assert.That(activeClients, Is.EqualTo(1000));
@@ -305,7 +296,7 @@ public sealed class McpOAuthRefreshTests
             Assert.That(stored.OAuthScope, Is.EqualTo(FullScope));
             Assert.That(stored.SecurityStamp, Is.Not.Null);
         });
-        Assert.That(stored.SecurityStamp, Is.EqualTo(await ScalarAsync<Guid>("SELECT SecurityStamp FROM dbo.Users WHERE Id = 1;")));
+        Assert.That(stored.SecurityStamp, Is.EqualTo(await ScalarAsync<Guid>("SELECT SecurityStamp FROM public.Users WHERE Id = 1;")));
 
         // A fresh service provider has no OAuth memory from the issuing process.
         await host.DisposeAsync();
@@ -369,7 +360,7 @@ public sealed class McpOAuthRefreshTests
             Assert.That(stored.RevokedAtUtc, Is.Null);
         });
 
-        await ExecuteAsync("UPDATE dbo.UserTokens SET OAuthResource = @Resource WHERE Id = @Id;", new { Resource = otherResource, stored.Id });
+        await ExecuteAsync("UPDATE public.UserTokens SET OAuthResource = @Resource WHERE Id = @Id;", new { Resource = otherResource, stored.Id });
         using var wrongStoredResource = await RefreshAsync(host.Client, refresh);
         await AssertOAuthErrorAsync(wrongStoredResource, "invalid_grant");
         stored = (await ReadTokensAsync()).Single();
@@ -380,7 +371,7 @@ public sealed class McpOAuthRefreshTests
             Assert.That(stored.ReplacedByTokenId, Is.Null);
         });
 
-        await ExecuteAsync("UPDATE dbo.UserTokens SET OAuthResource = @Resource WHERE Id = @Id;", new { Resource, stored.Id });
+        await ExecuteAsync("UPDATE public.UserTokens SET OAuthResource = @Resource WHERE Id = @Id;", new { Resource, stored.Id });
         using var validResource = await RefreshAsync(host.Client, refresh);
         await ReadSuccessAsync(validResource);
     }
@@ -389,7 +380,7 @@ public sealed class McpOAuthRefreshTests
     public async Task ExpiredRefresh_UsesDatabaseExpiry_AndDoesNotIssueReplacement()
     {
         var initial = await AuthorizeAsync(host.Client);
-        await ExecuteAsync("UPDATE dbo.UserTokens SET ExpiresAtUtc = DATEADD(minute, -1, SYSUTCDATETIME());");
+        await ExecuteAsync("UPDATE public.UserTokens SET ExpiresAtUtc = CURRENT_TIMESTAMP - INTERVAL '1 minute';");
         using var expired = await RefreshAsync(host.Client, initial.GetProperty("refresh_token").GetString()!);
         await AssertOAuthErrorAsync(expired, "invalid_grant");
         var rows = await ReadTokensAsync();
@@ -510,7 +501,7 @@ public sealed class McpOAuthRefreshTests
     [TestCase(4)] // Region
     public async Task FoodAndRegionRoles_CanAuthorizeAndRefreshMcpTokens(int role)
     {
-        await ExecuteAsync("UPDATE dbo.Users SET RoleEnum = @Role;", new { Role = role });
+        await ExecuteAsync("UPDATE public.Users SET RoleEnum = @Role;", new { Role = role });
         var initial = await AuthorizeAsync(host.Client);
         await AssertMcpAccessAsync(host.Client, initial.GetProperty("access_token").GetString()!);
         using var response = await RefreshAsync(host.Client, initial.GetProperty("refresh_token").GetString()!);
@@ -518,14 +509,14 @@ public sealed class McpOAuthRefreshTests
         await AssertMcpAccessAsync(host.Client, replacement.GetProperty("access_token").GetString()!);
     }
 
-    [TestCase("SecurityStamp = NEWID()")]
-    [TestCase("IsActive = 0")]
+    [TestCase("SecurityStamp = gen_random_uuid()")]
+    [TestCase("IsActive = FALSE")]
     [TestCase("RoleEnum = 0")]
-    [TestCase("LockoutEndUtc = DATEADD(minute, 5, SYSUTCDATETIME())")]
+    [TestCase("LockoutEndUtc = CURRENT_TIMESTAMP + INTERVAL '5 minutes'")]
     public async Task UserSecurityChanges_InvalidateRefreshFamily(string update)
     {
         var initial = await AuthorizeAsync(host.Client);
-        await ExecuteAsync("UPDATE dbo.Users SET " + update + " WHERE Id = 1;");
+        await ExecuteAsync("UPDATE public.Users SET " + update + " WHERE Id = 1;");
         using var response = await RefreshAsync(host.Client, initial.GetProperty("refresh_token").GetString()!);
         await AssertOAuthErrorAsync(response, "invalid_grant");
         Assert.That((await ReadTokensAsync()).All(row => row.RevokedAtUtc.HasValue), Is.True);
@@ -698,37 +689,28 @@ public sealed class McpOAuthRefreshTests
 
     private async Task ExecuteAsync(string sql, object? parameters = null)
     {
-        await using var connection = new SqlConnection(connectionString);
+        await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
-        // OAuthClientRedirectUris has an indexed persisted computed column.
-        await connection.ExecuteAsync("""
-            SET ANSI_NULLS ON;
-            SET ANSI_PADDING ON;
-            SET ANSI_WARNINGS ON;
-            SET ARITHABORT ON;
-            SET CONCAT_NULL_YIELDS_NULL ON;
-            SET QUOTED_IDENTIFIER ON;
-            SET NUMERIC_ROUNDABORT OFF;
-            """ + sql, parameters);
+        await connection.ExecuteAsync(sql, parameters);
     }
 
     private async Task<T> ScalarAsync<T>(string sql, object? parameters = null)
     {
-        await using var connection = new SqlConnection(connectionString);
+        await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         return await connection.QuerySingleAsync<T>(sql, parameters);
     }
 
     private async Task<List<UserToken>> ReadTokensAsync()
     {
-        await using var connection = new SqlConnection(connectionString);
+        await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
-        return (await connection.QueryAsync<UserToken>("SELECT * FROM dbo.UserTokens ORDER BY Id;")).AsList();
+        return (await connection.QueryAsync<UserToken>("SELECT * FROM public.UserTokens ORDER BY Id;")).AsList();
     }
 
     private void ValidateDatabaseName()
     {
-        if (!Regex.IsMatch(databaseName, @"\AUluBilgeOAuthTests_[0-9a-f]{32}\z", RegexOptions.CultureInvariant))
+        if (!Regex.IsMatch(databaseName, @"\Aulubilge_oauth_tests_[0-9a-f]{32}\z", RegexOptions.CultureInvariant))
             throw new InvalidOperationException("Yalnizca bu testin olusturdugu gecici veritabani degistirilebilir.");
     }
 

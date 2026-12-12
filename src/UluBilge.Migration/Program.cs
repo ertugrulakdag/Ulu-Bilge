@@ -1,7 +1,7 @@
-﻿using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
+using Npgsql;
+using NpgsqlTypes;
 using System.Diagnostics;
-using System.Text.RegularExpressions;
 
 namespace UluBilge.Migration
 {
@@ -9,261 +9,142 @@ namespace UluBilge.Migration
     {
         private static async Task<int> Main()
         {
-            int exitCode;
             try
             {
-                exitCode = await RunAsync();
+                return await RunAsync();
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                WriteLine("Beklenmeyen bir hata oluştu.", ConsoleColor.Red);
-                WriteLine($"Neden: {ex.Message}", ConsoleColor.Red);
-                exitCode = 1;
-            }
-
-            WaitForUserAcknowledgement();
-            return exitCode;
-        }
-
-        private static void WaitForUserAcknowledgement()
-        {
-            Console.WriteLine();
-            WriteLine("Kapatmak için bir tuşa basın...", ConsoleColor.DarkGray);
-            try
-            {
-                Console.ReadKey(intercept: true);
-            }
-            catch (InvalidOperationException ex)
-            {
-                WriteLine($"Neden: {ex.Message}", ConsoleColor.Red);
+                WriteLine($"Veritabanı geçişi başarısız: {exception.Message}", ConsoleColor.Red);
+                return 1;
             }
         }
 
         private static async Task<int> RunAsync()
         {
-            var baseDir = AppContext.BaseDirectory;
-
+            var baseDirectory = AppContext.BaseDirectory;
             var configuration = new ConfigurationBuilder()
-                .SetBasePath(baseDir)
+                .SetBasePath(baseDirectory)
                 .AddJsonFile("appsettings.json", optional: false)
+                .AddEnvironmentVariables()
                 .Build();
 
-            var projectName = configuration["ProjectName"] ?? "Migration";
             var connectionString = configuration.GetConnectionString("WriteConnection");
             if (string.IsNullOrWhiteSpace(connectionString))
+                throw new InvalidOperationException("ConnectionStrings:WriteConnection bulunamadı.");
+
+            var connectionInfo = new NpgsqlConnectionStringBuilder(connectionString);
+            WriteLine($"Proje: {configuration["ProjectName"] ?? "Migration"}", ConsoleColor.Cyan);
+            WriteLine($"PostgreSQL: {connectionInfo.Host}:{connectionInfo.Port} / {connectionInfo.Database}", ConsoleColor.Cyan);
+
+            var migrationsDirectory = Path.Combine(baseDirectory, "Migrations");
+            if (!Directory.Exists(migrationsDirectory))
+                throw new DirectoryNotFoundException($"Veritabanı geçiş klasörü bulunamadı: {migrationsDirectory}");
+
+            var files = Directory.GetFiles(migrationsDirectory, "*.sql")
+                .OrderBy(Path.GetFileName, StringComparer.Ordinal)
+                .ToArray();
+
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+
+            // Aynı veritabanında eşzamanlı iki migration işlemi çalışmasın. Bağlantı kapanınca kilit bırakılır.
+            await using (var lockCommand = new NpgsqlCommand("SELECT pg_advisory_lock(8462911052001);", connection))
             {
-                WriteLine("Yapılandırmada 'ConnectionStrings:WriteConnection' bulunamadı.", ConsoleColor.Red);
-                return 1;
+                lockCommand.CommandTimeout = 120;
+                await lockCommand.ExecuteNonQueryAsync();
             }
 
-            var connectionInfo = new SqlConnectionStringBuilder(connectionString);
-
-            Console.WriteLine();
-            PrintBanner($"ÇALIŞILAN PROJE: {projectName}", ConsoleColor.Green);
-            Console.WriteLine();
-            WriteLine($"Proje       : {projectName}", ConsoleColor.Cyan);
-            WriteLine($"Sunucu      : {connectionInfo.DataSource}", ConsoleColor.Cyan);
-            WriteLine($"Veritabanı  : {connectionInfo.InitialCatalog}", ConsoleColor.Cyan);
-            WriteLine($"İşleme Başlanıyor...", ConsoleColor.Green);
-            Console.WriteLine();
-
-            var migrationsDir = Path.Combine(baseDir, "Migrations");
-            if (!Directory.Exists(migrationsDir))
+            try
             {
-                WriteLine($"Veritabanı geçiş dosyalarının bulunduğu klasör yok: {migrationsDir}", ConsoleColor.Red);
-                return 1;
-            }
+                await EnsureHistoryTableAsync(connection);
+                var appliedMigrations = await GetAppliedMigrationsAsync(connection);
+                var productVersion = typeof(Program).Assembly.GetName().Version?.ToString() ?? "1.0.0.0";
+                var totalStopwatch = Stopwatch.StartNew();
+                var appliedCount = 0;
+                var skippedCount = 0;
 
-            var files = Directory.GetFiles(migrationsDir, "*.sql")
-                .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+                foreach (var file in files)
+                {
+                    var migrationId = Path.GetFileNameWithoutExtension(file);
+                    if (appliedMigrations.Contains(migrationId))
+                    {
+                        WriteLine($"[ATLANDI] {migrationId} (zaten uygulanmış)", ConsoleColor.Yellow);
+                        skippedCount++;
+                        continue;
+                    }
 
-            if (files.Count == 0)
-            {
-                WriteLine("Çalıştırılacak veritabanı geçiş dosyası bulunamadı.", ConsoleColor.Yellow);
+                    var sql = await File.ReadAllTextAsync(file);
+                    if (string.IsNullOrWhiteSpace(sql))
+                        throw new InvalidOperationException($"Boş migration dosyası: {migrationId}");
+
+                    var stopwatch = Stopwatch.StartNew();
+                    await using var transaction = await connection.BeginTransactionAsync();
+                    try
+                    {
+                        // SQL metni tek parça gönderilir; PostgreSQL dollar-quoted fonksiyonları bölünmez.
+                        await using (var command = new NpgsqlCommand(sql, connection, transaction))
+                        {
+                            command.CommandTimeout = 120;
+                            await command.ExecuteNonQueryAsync();
+                        }
+
+                        await using (var historyCommand = new NpgsqlCommand("""
+                            INSERT INTO public.__migrationshistory (migrationid, productversion, createdate)
+                            VALUES (@migrationId, @productVersion, @createDate);
+                            """, connection, transaction))
+                        {
+                            historyCommand.Parameters.AddWithValue("migrationId", migrationId);
+                            historyCommand.Parameters.AddWithValue("productVersion", productVersion);
+                            historyCommand.Parameters.AddWithValue("createDate", NpgsqlDbType.TimestampTz, DateTime.UtcNow);
+                            await historyCommand.ExecuteNonQueryAsync();
+                        }
+
+                        await transaction.CommitAsync();
+                        WriteLine($"[BAŞARILI] {migrationId} ({stopwatch.ElapsedMilliseconds} ms)", ConsoleColor.Green);
+                        appliedCount++;
+                    }
+                    catch (Exception exception)
+                    {
+                        await transaction.RollbackAsync();
+                        throw new InvalidOperationException($"{migrationId} geri alındı. {exception.Message}", exception);
+                    }
+                }
+
+                WriteLine($"Tamamlandı: {appliedCount} uygulandı, {skippedCount} atlandı ({totalStopwatch.ElapsedMilliseconds} ms).", ConsoleColor.Green);
                 return 0;
             }
-
-            var productVersion = typeof(Program).Assembly.GetName().Version?.ToString() ?? "1.0.0.0";
-
-            await using var connection = new SqlConnection(connectionString);
-            try
+            finally
             {
-                await connection.OpenAsync();
-            }
-            catch (Exception ex)
-            {
-                WriteLine("Veritabanına bağlanılamadı.", ConsoleColor.Red);
-                WriteLine($"Neden: {ex.Message}", ConsoleColor.Red);
-                return 1;
-            }
-
-            try
-            {
-                await EnsureHistoryTableSchemaAsync(connection);
-            }
-            catch (Exception ex)
-            {
-                WriteLine("Veritabanı geçiş geçmişi tablosu hazırlanamadı.", ConsoleColor.Red);
-                WriteLine($"Neden: {ex.Message}", ConsoleColor.Red);
-                return 1;
-            }
-
-            HashSet<string> applied;
-            try
-            {
-                applied = await GetAppliedMigrationsAsync(connection);
-            }
-            catch (Exception ex)
-            {
-                WriteLine("Veritabanı geçiş geçmişi okunamadı.", ConsoleColor.Red);
-                WriteLine($"Neden: {ex.Message}", ConsoleColor.Red);
-                return 1;
-            }
-
-            var appliedCount = 0;
-            var skippedCount = 0;
-            var totalStopwatch = Stopwatch.StartNew();
-
-            foreach (var file in files)
-            {
-                var migrationId = Path.GetFileNameWithoutExtension(file);
-
-                if (applied.Contains(migrationId))
+                if (connection.State == System.Data.ConnectionState.Open)
                 {
-                    WriteLine($"[ATLANDI]  {migrationId}  (zaten uygulanmış)", ConsoleColor.Yellow);
-                    skippedCount++;
-                    continue;
-                }
-
-                var sql = await File.ReadAllTextAsync(file);
-                var batches = SplitBatches(sql);
-
-                if (batches.Count == 0)
-                {
-                    WriteLine($"[UYARI]    {migrationId}  içinde çalıştırılacak SQL bulunamadı, atlanıyor.", ConsoleColor.Yellow);
-                    continue;
-                }
-
-                var stopwatch = Stopwatch.StartNew();
-                var batchIndex = 0;
-                try
-                {
-                    foreach (var batch in batches)
-                    {
-                        batchIndex++;
-                        using var command = connection.CreateCommand();
-                        command.CommandText = batch;
-                        command.CommandTimeout = 120;
-                        await command.ExecuteNonQueryAsync();
-                    }
-
-                    var createDateUtc = DateTime.UtcNow;
-                    using (var historyCommand = connection.CreateCommand())
-                    {
-                        historyCommand.CommandText =
-                            "INSERT INTO dbo.__MigrationsHistory (MigrationId, ProductVersion, CreateDate) VALUES (@MigrationId, @ProductVersion, @CreateDate);";
-                        historyCommand.Parameters.AddWithValue("@MigrationId", migrationId);
-                        historyCommand.Parameters.AddWithValue("@ProductVersion", productVersion);
-                        historyCommand.Parameters.Add("@CreateDate", System.Data.SqlDbType.DateTime2).Value = createDateUtc;
-                        await historyCommand.ExecuteNonQueryAsync();
-                    }
-
-                    stopwatch.Stop();
-                    WriteLine(
-                        $"[BAŞARILI] {migrationId}  ({batches.Count} komut grubu, {stopwatch.ElapsedMilliseconds} ms, UTC: {createDateUtc:yyyy-MM-dd HH:mm:ss})",
-                        ConsoleColor.Green);
-                    appliedCount++;
-                }
-                catch (Exception ex)
-                {
-                    stopwatch.Stop();
-                    WriteLine(
-                        $"[HATA]     {migrationId}  {batchIndex}/{batches.Count} komut grubunda başarısız oldu ({stopwatch.ElapsedMilliseconds} ms)",
-                        ConsoleColor.Red);
-                    WriteLine($"           Neden: {ex.Message}", ConsoleColor.Red);
-                    totalStopwatch.Stop();
-                    PrintSummary(appliedCount, skippedCount, files.Count, totalStopwatch.ElapsedMilliseconds, failed: true);
-                    return 1;
+                    await using var unlockCommand = new NpgsqlCommand("SELECT pg_advisory_unlock(8462911052001);", connection);
+                    await unlockCommand.ExecuteNonQueryAsync();
                 }
             }
-
-            totalStopwatch.Stop();
-            PrintSummary(appliedCount, skippedCount, files.Count, totalStopwatch.ElapsedMilliseconds, failed: false);
-            return 0;
         }
 
-        private static async Task EnsureHistoryTableSchemaAsync(SqlConnection connection)
+        private static async Task EnsureHistoryTableAsync(NpgsqlConnection connection)
         {
-            using var command = connection.CreateCommand();
-            command.CommandText = """
-            IF OBJECT_ID('dbo.__MigrationsHistory', 'U') IS NULL
-            BEGIN
-                CREATE TABLE [dbo].[__MigrationsHistory] (
-                    [MigrationId] [nvarchar](150) NOT NULL,
-                    [ProductVersion] [nvarchar](32) NOT NULL,
-                    [CreateDate] [datetime2](3) NOT NULL DEFAULT (SYSUTCDATETIME()),
-                    CONSTRAINT [PK___MigrationsHistory] PRIMARY KEY CLUSTERED ([MigrationId] ASC)
+            await using var command = new NpgsqlCommand("""
+                CREATE TABLE IF NOT EXISTS public.__migrationshistory (
+                    migrationid varchar(150) PRIMARY KEY,
+                    productversion varchar(32) NOT NULL,
+                    createdate timestamp(3) with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
-            END;
-
-            IF OBJECT_ID('dbo.__MigrationsHistory', 'U') IS NOT NULL
-               AND COL_LENGTH('dbo.__MigrationsHistory', 'CreateDate') IS NULL
-            BEGIN
-                ALTER TABLE dbo.__MigrationsHistory ADD CreateDate DATETIME2(3) NOT NULL
-                    CONSTRAINT DF___MigrationsHistory_CreateDate DEFAULT (SYSUTCDATETIME());
-            END;
-            """;
+                """, connection);
             await command.ExecuteNonQueryAsync();
         }
 
-        private static async Task<HashSet<string>> GetAppliedMigrationsAsync(SqlConnection connection)
+        private static async Task<HashSet<string>> GetAppliedMigrationsAsync(NpgsqlConnection connection)
         {
-            var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            using (var checkCommand = connection.CreateCommand())
-            {
-                checkCommand.CommandText = "SELECT OBJECT_ID('dbo.__MigrationsHistory', 'U');";
-                var tableId = await checkCommand.ExecuteScalarAsync();
-                if (tableId is null or DBNull)
-                    return result;
-            }
-
-            using var selectCommand = connection.CreateCommand();
-            selectCommand.CommandText = "SELECT MigrationId FROM dbo.__MigrationsHistory;";
-            using var reader = await selectCommand.ExecuteReaderAsync();
+            var result = new HashSet<string>(StringComparer.Ordinal);
+            await using var command = new NpgsqlCommand("SELECT migrationid FROM public.__migrationshistory;", connection);
+            await using var reader = await command.ExecuteReaderAsync();
             while (await reader.ReadAsync())
                 result.Add(reader.GetString(0));
 
             return result;
-        }
-
-        private static List<string> SplitBatches(string sql)
-        {
-            return Regex.Split(sql, @"^\s*GO\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase)
-                .Select(b => b.Trim())
-                .Where(b => b.Length > 0)
-                .ToList();
-        } 
-
-        private static void PrintBanner(string text, ConsoleColor color)
-        {
-            var border = new string('#', text.Length + 4);
-            WriteLine(border, color);
-            WriteLine($"# {text} #", color);
-            WriteLine(border, color);
-        }
-
-        private static void PrintSummary(int applied, int skipped, int total, long elapsedMs, bool failed)
-        {
-            Console.WriteLine();
-            WriteLine("--------------------------------------------------", ConsoleColor.DarkGray);
-            WriteLine($"Toplam dosya : {total}", ConsoleColor.Cyan);
-            WriteLine($"Uygulanan    : {applied}", ConsoleColor.Green);
-            WriteLine($"Atlanan      : {skipped}", ConsoleColor.Yellow);
-            WriteLine($"Geçen süre   : {elapsedMs} ms", ConsoleColor.Cyan);
-            WriteLine(failed ? "Sonuç        : HATA İLE DURDU" : "Sonuç        : TAMAMLANDI", failed ? ConsoleColor.Red : ConsoleColor.Green);
-            WriteLine("--------------------------------------------------", ConsoleColor.DarkGray);
         }
 
         private static void WriteLine(string text, ConsoleColor color)
@@ -273,5 +154,4 @@ namespace UluBilge.Migration
             Console.ResetColor();
         }
     }
-
 }

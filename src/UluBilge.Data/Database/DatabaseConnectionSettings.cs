@@ -1,4 +1,4 @@
-using Microsoft.Data.SqlClient;
+using Npgsql;
 using Microsoft.Extensions.Configuration;
 
 namespace UluBilge.Data.Database
@@ -24,19 +24,21 @@ namespace UluBilge.Data.Database
 
             try
             {
-                var builder = new SqlConnectionStringBuilder(connectionString);
-                if (string.IsNullOrWhiteSpace(builder.DataSource) || string.IsNullOrWhiteSpace(builder.InitialCatalog))
+                var builder = new NpgsqlConnectionStringBuilder(connectionString);
+                if (string.IsNullOrWhiteSpace(builder.Host) || string.IsNullOrWhiteSpace(builder.Database))
                 {
                     throw new InvalidOperationException($"ConnectionStrings:{name} bağlantı bilgisinde sunucu ve veritabanı belirtilmelidir.");
                 }
+                // Yerleşik fonksiyonların kullanıcı şemasındaki aynı adlı nesnelerle gölgelenmesini önler.
+                builder.SearchPath = "pg_catalog";
+                return builder.ConnectionString;
             }
             catch (ArgumentException)
             {
                 // Bağlantı bilgisini ve ayrıştırma ayrıntılarını hata mesajına eklemeyin.
-                throw new InvalidOperationException($"ConnectionStrings:{name} geçerli bir SQL Server bağlantı bilgisi değildir.");
+                throw new InvalidOperationException($"ConnectionStrings:{name} geçerli bir PostgreSQL bağlantı bilgisi değildir.");
             }
 
-            return connectionString;
         }
     }
 }

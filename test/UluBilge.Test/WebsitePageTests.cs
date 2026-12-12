@@ -40,8 +40,8 @@ public sealed class WebsitePageTests(string environment)
             builder.ConfigureLogging(logging => logging.ClearProviders());
             builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["ConnectionStrings:ReadConnection"] = "Server=unused;Database=unused",
-                ["ConnectionStrings:WriteConnection"] = "Server=unused;Database=unused",
+                ["ConnectionStrings:ReadConnection"] = "Host=unused;Database=unused",
+                ["ConnectionStrings:WriteConnection"] = "Host=unused;Database=unused",
                 ["Jwt:Issuer"] = "WebsitePageTests", ["Jwt:Audience"] = "WebsitePageTests.Rest",
                 ["Jwt:SigningKeyBase64"] = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)),
                 ["OAuth:ServerUrl"] = "https://ulubilge.example",

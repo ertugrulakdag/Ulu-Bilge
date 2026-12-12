@@ -10,19 +10,18 @@ namespace UluBilge.Data.Repository
         {
             const string sql = @"
                 SELECT ClientId, DisplayName, IsActive, CreatedAtUtc
-                FROM dbo.OAuthClients
+                FROM public.OAuthClients
                 WHERE ClientId = @ClientId;
 
                 SELECT RedirectUri
-                FROM dbo.OAuthClientRedirectUris
+                FROM public.OAuthClientRedirectUris
                 WHERE ClientId = @ClientId;";
 
             using var results = await unitOfWork.Connection.QueryMultipleAsync(new CommandDefinition(sql, new { ClientId = clientId }, unitOfWork.Transaction, cancellationToken: ct));
             var client = await results.ReadSingleOrDefaultAsync<OAuthClient>();
             var redirectUris = await results.ReadAsync<string>();
 
-            // SQL Server, BIN2 karşılaştırmasında bile sondaki boşlukları eşit sayar.
-            // OAuth istemci kimliği ise kayıtlı değerle birebir aynı olmalıdır.
+            // OAuth istemci kimliği kayıtlı değerle birebir aynı olmalıdır.
             if (client is null || !string.Equals(client.ClientId, clientId, StringComparison.Ordinal))
             {
                 return null;
@@ -40,38 +39,26 @@ namespace UluBilge.Data.Repository
                 throw new InvalidOperationException("OAuth istemci kaydı etkin bir veritabanı transaction işlemi gerektirir.");
             }
 
+            // Kayıt sınırını API instance'ları arasında uygular. Kilit, dönüş adresleri
+            // dahil tüm transaction bitene kadar tutulur; sonraki komut güncel sayıyı okur.
+            await unitOfWork.Connection.ExecuteAsync(new CommandDefinition(
+                "LOCK TABLE public.OAuthClients IN EXCLUSIVE MODE;", transaction: unitOfWork.Transaction, cancellationToken: ct));
+
             const string insertClientSql = @"
-                -- Kayıt sınırını farklı API instance'ları arasında da atomik uygular.
-                -- Kilit, dönüş adresleri dahil tüm kayıt transaction'ı bitene kadar tutulur.
-                DECLARE @ClientCount int;
-                SELECT @ClientCount = COUNT(*) FROM dbo.OAuthClients WITH (TABLOCKX, HOLDLOCK) WHERE IsActive = 1;
-                IF @ClientCount >= 1000 OR EXISTS (SELECT 1 FROM dbo.OAuthClients WHERE ClientId = @ClientId)
-                BEGIN
-                    SELECT CAST(0 AS bit);
-                    RETURN;
-                END;
+                INSERT INTO public.OAuthClients (ClientId, DisplayName, IsActive, CreatedAtUtc)
+                SELECT @ClientId, @DisplayName, @IsActive, @CreatedAtUtc
+                WHERE (SELECT COUNT(*) FROM public.OAuthClients WHERE IsActive) < 1000
+                    AND NOT EXISTS (SELECT 1 FROM public.OAuthClients WHERE ClientId = @ClientId)
+                RETURNING TRUE;";
 
-                INSERT INTO dbo.OAuthClients (ClientId, DisplayName, IsActive, CreatedAtUtc)
-                VALUES (@ClientId, @DisplayName, @IsActive, @CreatedAtUtc);
-                SELECT CAST(1 AS bit);";
-
-            var inserted = await unitOfWork.Connection.QuerySingleAsync<bool>(new CommandDefinition(insertClientSql, client, unitOfWork.Transaction, cancellationToken: ct));
+            var inserted = await unitOfWork.Connection.QuerySingleOrDefaultAsync<bool>(new CommandDefinition(insertClientSql, client, unitOfWork.Transaction, cancellationToken: ct));
             if (!inserted)
             {
                 return false;
             }
 
             const string insertRedirectUriSql = @"
-                -- RedirectUriHash üzerindeki indeksin ayarları INSERT ile aynı batch'te uygulanır.
-                SET ANSI_NULLS ON;
-                SET ANSI_PADDING ON;
-                SET ANSI_WARNINGS ON;
-                SET ARITHABORT ON;
-                SET CONCAT_NULL_YIELDS_NULL ON;
-                SET QUOTED_IDENTIFIER ON;
-                SET NUMERIC_ROUNDABORT OFF;
-
-                INSERT INTO dbo.OAuthClientRedirectUris (ClientId, RedirectUri)
+                INSERT INTO public.OAuthClientRedirectUris (ClientId, RedirectUri)
                 VALUES (@ClientId, @RedirectUri);";
 
             var redirectUris = client.RedirectUris.Distinct(StringComparer.Ordinal).Select(redirectUri => new { client.ClientId, RedirectUri = redirectUri });

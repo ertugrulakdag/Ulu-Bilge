@@ -3,7 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Dapper;
-using Microsoft.Data.SqlClient;
+using Npgsql;
 using UluBilge.Core.Enums;
 using UluBilge.Core.Models;
 using UluBilge.Data.Abstract;
@@ -26,105 +26,91 @@ namespace UluBilge.Data.Database
                 if (snapshot is not null)
                     return;
 
-                const string sql = @"
-                DECLARE @CanReadViewMetadata bit = CASE
-                    WHEN HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DEFINITION') = 1
-                        AND HAS_PERMS_BY_NAME(N'sys.sql_expression_dependencies', N'OBJECT', N'SELECT') = 1
-                    THEN 1 ELSE 0 END;
+                const string sql = """
+                    SELECT c.oid::int AS ObjectId, n.nspname AS SchemaName, c.relname AS TableName,
+                        CASE WHEN c.relkind = 'v' THEN 2 ELSE 1 END AS TableOrViewType,
+                        a.attnum::int AS ColumnId, a.attname AS ColumnName,
+                        format_type(a.atttypid, NULL) AS DataType, NOT a.attnotnull AS IsNullable,
+                        array_position(pk.conkey, a.attnum) AS PrimaryKeyOrder,
+                        COALESCE(ic.character_maximum_length, -1)::int AS MaxLength,
+                        COALESCE(ic.numeric_precision, 0)::int AS Precision,
+                        COALESCE(ic.numeric_scale, 0)::int AS Scale
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                    LEFT JOIN pg_constraint pk ON pk.conrelid = c.oid AND pk.contype = 'p'
+                    LEFT JOIN information_schema.columns ic ON ic.table_schema = n.nspname
+                        AND ic.table_name = c.relname AND ic.column_name = a.attname
+                    WHERE c.relkind IN ('r', 'p', 'v')
+                        AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_'
+                        AND has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')
+                        AND NOT EXISTS (SELECT 1 FROM pg_inherits inheritance WHERE inheritance.inhparent = c.oid)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM pg_attribute ca JOIN pg_type t ON t.oid = ca.atttypid
+                            JOIN pg_namespace tn ON tn.oid = t.typnamespace
+                            WHERE ca.attrelid = c.oid AND ca.attnum > 0 AND NOT ca.attisdropped
+                                AND (ca.attgenerated <> '' OR tn.nspname <> 'pg_catalog'
+                                    OR NOT has_column_privilege(c.oid, ca.attnum, 'SELECT')))
+                    ORDER BY c.oid, a.attnum;
 
-                SELECT
-                    o.object_id AS ObjectId,
-                    s.name AS SchemaName,
-                    o.name AS TableName,
-                    CASE WHEN o.type = 'U' THEN 1 ELSE 2 END AS TableOrViewType,
-                    c.column_id AS ColumnId,
-                    c.name AS ColumnName,
-                    TYPE_NAME(c.system_type_id) AS DataType,
-                    c.is_nullable AS IsNullable,
-                    CAST(pk.key_ordinal AS int) AS PrimaryKeyOrder,
-                    CAST(c.max_length AS int) AS MaxLength,
-                    c.precision AS Precision,
-                    c.scale AS Scale
-                FROM sys.objects o
-                LEFT JOIN sys.tables t ON t.object_id = o.object_id
-                INNER JOIN sys.schemas s ON s.schema_id = o.schema_id
-                INNER JOIN sys.columns c ON c.object_id = o.object_id
-                LEFT JOIN (
-                    SELECT ic.object_id, ic.column_id, ic.key_ordinal
-                    FROM sys.indexes i
-                    INNER JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-                    WHERE i.is_primary_key = 1 AND ic.key_ordinal > 0
-                ) pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id
-                WHERE o.is_ms_shipped = 0 AND o.type IN ('U', 'V')
-                    AND ((o.type = 'U' AND t.temporal_type <> 1 AND t.is_external = 0
-                        AND NOT EXISTS (SELECT 1 FROM sys.computed_columns computed WHERE computed.object_id = o.object_id))
-                        OR (o.type = 'V' AND @CanReadViewMetadata = 1))
-                    AND NOT EXISTS (
-                        SELECT 1 FROM sys.columns clrColumn
-                        INNER JOIN sys.types clrType ON clrType.user_type_id = clrColumn.user_type_id
-                        WHERE clrColumn.object_id = o.object_id AND clrType.is_assembly_type = 1)
-                    AND HAS_PERMS_BY_NAME(QUOTENAME(s.name) + N'.' + QUOTENAME(o.name), N'OBJECT', N'SELECT') = 1
-                    AND NOT EXISTS (
-                        SELECT 1 FROM sys.columns deniedColumn
-                        WHERE deniedColumn.object_id = o.object_id
-                            AND ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name) + N'.' + QUOTENAME(o.name), N'OBJECT', N'SELECT', deniedColumn.name, N'COLUMN'), 0) = 0)
-                    AND c.is_hidden = 0
-                ORDER BY o.object_id, c.column_id;
+                    SELECT fk.oid::int AS ForeignKeyId, fk.conname AS Name,
+                        fk.conrelid::int AS SourceObjectId, sa.attname AS SourceColumnName,
+                        fk.confrelid::int AS TargetObjectId, ta.attname AS TargetColumnName,
+                        k.ordinality::int AS ColumnOrder
+                    FROM pg_constraint fk
+                    CROSS JOIN LATERAL unnest(fk.conkey, fk.confkey) WITH ORDINALITY AS k(source_attnum, target_attnum, ordinality)
+                    JOIN pg_attribute sa ON sa.attrelid = fk.conrelid AND sa.attnum = k.source_attnum
+                    JOIN pg_attribute ta ON ta.attrelid = fk.confrelid AND ta.attnum = k.target_attnum
+                    WHERE fk.contype = 'f' AND NOT sa.attisdropped AND NOT ta.attisdropped
+                    ORDER BY fk.oid, k.ordinality;
 
-                SELECT
-                    fk.object_id AS ForeignKeyId,
-                    fk.name AS Name,
-                    source.object_id AS SourceObjectId,
-                    sourceColumn.name AS SourceColumnName,
-                    target.object_id AS TargetObjectId,
-                    targetColumn.name AS TargetColumnName,
-                    fkc.constraint_column_id AS ColumnOrder
-                FROM sys.foreign_keys fk
-                INNER JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
-                INNER JOIN sys.tables source ON source.object_id = fk.parent_object_id
-                INNER JOIN sys.columns sourceColumn ON sourceColumn.object_id = source.object_id AND sourceColumn.column_id = fkc.parent_column_id
-                INNER JOIN sys.tables target ON target.object_id = fk.referenced_object_id
-                INNER JOIN sys.columns targetColumn ON targetColumn.object_id = target.object_id AND targetColumn.column_id = fkc.referenced_column_id
-                WHERE sourceColumn.is_hidden = 0 AND targetColumn.is_hidden = 0
-                ORDER BY fk.object_id, fkc.constraint_column_id;
+                    SELECT c.oid::int AS ObjectId, c.relname AS Name, pg_get_viewdef(c.oid, true) AS Definition
+                    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE c.relkind = 'v' AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_'
+                    ORDER BY c.oid;
 
-                SELECT v.object_id AS ObjectId, v.Name, m.definition AS Definition, m.uses_quoted_identifier AS UsesQuotedIdentifiers
-                FROM sys.views v
-                INNER JOIN sys.sql_modules m ON m.object_id = v.object_id
-                WHERE v.is_ms_shipped = 0 AND m.definition IS NOT NULL AND @CanReadViewMetadata = 1
-                ORDER BY v.object_id;
+                    SELECT datcollate FROM pg_database WHERE datname = current_database();
 
-                SELECT CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation'));
-                SELECT @CanReadViewMetadata;
+                    SELECT DISTINCT v.oid::int AS ViewObjectId,
+                        CASE WHEN d.refclassid = 'pg_class'::regclass THEN d.refobjid::int END AS ReferencedObjectId,
+                        CASE WHEN d.refclassid = 'pg_class'::regclass THEN 1 ELSE 0 END AS ReferencedClass,
+                        rn.nspname AS SchemaName, rc.relname AS ObjectName
+                    FROM pg_class v
+                    JOIN pg_namespace vn ON vn.oid = v.relnamespace
+                    JOIN pg_rewrite r ON r.ev_class = v.oid
+                    JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+                    LEFT JOIN pg_class rc ON d.refclassid = 'pg_class'::regclass AND rc.oid = d.refobjid
+                    LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+                    WHERE v.relkind = 'v' AND vn.nspname NOT IN ('pg_catalog', 'information_schema') AND vn.nspname !~ '^pg_'
+                        AND NOT (d.refclassid = 'pg_class'::regclass AND d.refobjid = v.oid)
+                        AND (d.refclassid = 'pg_class'::regclass
+                            OR (d.refclassid = 'pg_proc'::regclass AND EXISTS (
+                                SELECT 1 FROM pg_proc p JOIN pg_namespace pn ON pn.oid = p.pronamespace
+                                WHERE p.oid = d.refobjid AND pn.nspname <> 'pg_catalog'))
+                            OR (d.refclassid = 'pg_type'::regclass AND EXISTS (
+                                SELECT 1 FROM pg_type t JOIN pg_namespace tn ON tn.oid = t.typnamespace
+                                WHERE t.oid = d.refobjid AND tn.nspname <> 'pg_catalog'))
+                            OR (d.refclassid = 'pg_operator'::regclass AND EXISTS (
+                                SELECT 1 FROM pg_operator op JOIN pg_namespace onsp ON onsp.oid = op.oprnamespace
+                                JOIN pg_proc p ON p.oid = op.oprcode JOIN pg_namespace pn ON pn.oid = p.pronamespace
+                                WHERE op.oid = d.refobjid AND (onsp.nspname <> 'pg_catalog' OR pn.nspname <> 'pg_catalog'))))
+                    ORDER BY ViewObjectId, ReferencedObjectId;
+                    """;
 
-                IF @CanReadViewMetadata = 1
-                BEGIN
-                    SELECT d.referencing_id AS ViewObjectId, d.referenced_id AS ReferencedObjectId,
-                        CAST(d.referenced_class AS int) AS ReferencedClass,
-                        d.referenced_server_name AS ServerName, d.referenced_database_name AS DatabaseName,
-                        s.name AS SchemaName, o.name AS ObjectName,
-                        d.is_ambiguous AS IsAmbiguous, d.is_caller_dependent AS IsCallerDependent
-                    FROM sys.sql_expression_dependencies d
-                    INNER JOIN sys.views v ON v.object_id = d.referencing_id
-                    LEFT JOIN sys.objects o ON d.referenced_class = 1 AND o.object_id = d.referenced_id
-                    LEFT JOIN sys.schemas s ON s.schema_id = o.schema_id
-                    WHERE v.is_ms_shipped = 0
-                    ORDER BY d.referencing_id, d.referenced_id, d.referenced_minor_id;
-                END;";
-
-                await using var connection = new SqlConnection(settings.ReadConnection);
+                await using var connection = new NpgsqlConnection(settings.ReadConnection);
                 await connection.OpenAsync(ct);
+                await connection.ExecuteAsync(new CommandDefinition("SET search_path TO pg_catalog", cancellationToken: ct));
                 using var results = await connection.QueryMultipleAsync(new CommandDefinition(sql,
                     commandTimeout: options.TimeoutSeconds, cancellationToken: ct));
                 var columns = (await results.ReadAsync<ColumnRow>()).ToArray();
                 var foreignKeys = (await results.ReadAsync<ForeignKeyRow>()).ToArray();
                 var viewDefinitions = (await results.ReadAsync<ViewDefinitionRow>()).ToArray();
                 var collation = await results.ReadSingleAsync<string>();
-                var canReadViewMetadata = await results.ReadSingleAsync<bool>();
-                var viewDependencies = canReadViewMetadata ? (await results.ReadAsync<ViewDependencyRow>()).ToArray() : [];
+
+                var viewDependencies = (await results.ReadAsync<ViewDependencyRow>()).ToArray();
 
                 // Dışlama hem tablolar hem view'ler için tek yerde uygulanır.
-                var excluded = options.ExcludedTables.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var excluded = options.ExcludedTables.ToHashSet(StringComparer.Ordinal);
                 var candidates = columns
                     .Where(column => !excluded.Contains(column.SchemaName + "." + column.TableName))
                     .GroupBy(column => column.ObjectId)
@@ -142,7 +128,7 @@ namespace UluBilge.Data.Database
                     .Select(view => new
                     {
                         candidates[view.ObjectId][0].SchemaName, candidates[view.ObjectId][0].TableName,
-                        view.Definition, view.UsesQuotedIdentifiers,
+                        view.Definition,
                         Sources = viewDependencies.Where(dependency => dependency.ViewObjectId == view.ObjectId)
                             .Select(dependency => (dependency.SchemaName, dependency.ObjectName)).Distinct()
                             .OrderBy(source => source.SchemaName, StringComparer.Ordinal).ThenBy(source => source.ObjectName, StringComparer.Ordinal)
@@ -174,11 +160,9 @@ namespace UluBilge.Data.Database
             while (pending.Count > 0)
             {
                 // Yalnızca tüm kaynakları önceden doğrulanmış view'leri ekle.
-                // Döngüler, çözülemeyen adlar, UDF, synonym ve dış veritabanları bu kümeye giremez.
+                // Döngüler, sistem nesneleri ve kullanıcı fonksiyonları bu kümeye giremez.
                 var ready = pending.Values.Where(view => sources[view.ObjectId].All(dependency =>
-                    dependency.ReferencedClass == 1 && dependency.ServerName is null && dependency.DatabaseName is null
-                    && !dependency.IsAmbiguous && !dependency.IsCallerDependent
-                    && dependency.ReferencedObjectId is int id && allowed.ContainsKey(id))).ToArray();
+                    dependency.ReferencedClass == 1 && dependency.ReferencedObjectId is int id && allowed.ContainsKey(id))).ToArray();
                 if (ready.Length == 0)
                     break;
                 foreach (var view in ready)
@@ -187,12 +171,10 @@ namespace UluBilge.Data.Database
                     var names = sources[view.ObjectId].Select(dependency => (dependency.SchemaName!, dependency.ObjectName!)).Distinct().ToArray();
                     try
                     {
-                        // Metadata tek başına OPENQUERY, oturum fonksiyonları veya hints gibi yapıları engellemez.
-                        GenericReportSqlValidator.ValidateViewDefinition(view.Definition, view.UsesQuotedIdentifiers, names);
+                        GenericReportSqlValidator.ValidateViewDefinition(view.Definition, true, names);
                     }
-                    catch (ValidationException ex)
+                    catch (ValidationException)
                     {
-                        Console.WriteLine($"Validation failed for view {view.Name}: {ex.Message}"); 
                         continue;
                     }
                     allowed.Add(view.ObjectId, candidates[view.ObjectId]);
@@ -253,8 +235,8 @@ namespace UluBilge.Data.Database
             public bool IsNullable { get; set; }
             public int? PrimaryKeyOrder { get; set; }
             public int MaxLength { get; set; }
-            public byte Precision { get; set; }
-            public byte Scale { get; set; }
+            public int Precision { get; set; }
+            public int Scale { get; set; }
         }
 
         private sealed class ViewDefinitionRow
@@ -262,7 +244,6 @@ namespace UluBilge.Data.Database
             public int ObjectId { get; set; }
             public string Name { get; set; } = string.Empty;
             public string Definition { get; set; } = string.Empty;
-            public bool UsesQuotedIdentifiers { get; set; }
         }
 
         private sealed class ViewDependencyRow
@@ -270,12 +251,8 @@ namespace UluBilge.Data.Database
             public int ViewObjectId { get; set; }
             public int? ReferencedObjectId { get; set; }
             public int ReferencedClass { get; set; }
-            public string? ServerName { get; set; }
-            public string? DatabaseName { get; set; }
             public string? SchemaName { get; set; }
             public string? ObjectName { get; set; }
-            public bool IsAmbiguous { get; set; }
-            public bool IsCallerDependent { get; set; }
         }
 
         private sealed class ForeignKeyRow
