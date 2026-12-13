@@ -18,6 +18,7 @@ using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using Npgsql;
 using UluBilge.Api.Controllers;
+using UluBilge.Api.Exceptions;
 using UluBilge.Api.Extentions;
 using UluBilge.App.Authentication;
 using UluBilge.Core.Entities;
@@ -331,7 +332,7 @@ public sealed class McpOAuthRefreshTests
         using var wrongClient = await RefreshAsync(host.Client, refresh, clientId: otherClientId);
         await AssertOAuthErrorAsync(wrongClient, "invalid_grant");
         using var oauthAtRest = await host.Client.PostAsJsonAsync("/v1/Auth/RefreshToken", new { refreshToken = refresh });
-        Assert.That(oauthAtRest.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+        Assert.That(oauthAtRest.StatusCode, Is.EqualTo(HttpStatusCode.UnprocessableEntity));
         Assert.That((await ReadTokensAsync()).Single().ConsumedAtUtc, Is.Null);
         using var validOAuth = await RefreshAsync(host.Client, refresh);
         await ReadSuccessAsync(validOAuth);
@@ -562,11 +563,14 @@ public sealed class McpOAuthRefreshTests
             ["OAuth:ServerUrl"] = serverUrl
         });
         builder.Services.AddControllers().AddApplicationPart(typeof(AuthController).Assembly);
+        builder.Services.AddProblemDetails();
+        builder.Services.AddExceptionHandler<ApiExceptionHandler>();
         builder.Services.AddUluBilgeServices(builder.Configuration);
         builder.Services.AddApiAuthentication(builder.Configuration, builder.Environment);
         builder.Services.AddMcpOAuth(builder.Configuration, builder.Environment);
         builder.Services.AddMcpServer().WithHttpTransport();
         var application = builder.Build();
+        application.UseExceptionHandler();
         application.UseRouting();
         application.UseRateLimiter();
         application.UseAuthentication();

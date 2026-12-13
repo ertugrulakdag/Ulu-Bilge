@@ -106,7 +106,7 @@ CREATE INDEX ix_territories_regionid ON public.territories (regionid);
 CREATE INDEX ix_employeeterritories_territoryid ON public.employeeterritories (territoryid);
 
 CREATE VIEW public.customer_and_suppliers_by_city AS
-SELECT City, CompanyName, ContactName, 'Customers' AS Relationship 
+SELECT City, CompanyName, ContactName, 'Customers' AS Relationship
 FROM Customers
 UNION SELECT City, CompanyName, ContactName, 'Suppliers'
 FROM Suppliers;
@@ -122,9 +122,9 @@ FROM Products AS Product_List
 WHERE (((Product_List.Discontinued)=false));
 
 CREATE VIEW public.orders_qry AS
-SELECT Orders.OrderID, Orders.CustomerID, Orders.EmployeeID, Orders.OrderDate, Orders.RequiredDate, 
-	Orders.ShippedDate, Orders.ShipVia, Orders.Freight, Orders.ShipName, Orders.ShipAddress, Orders.ShipCity, 
-	Orders.ShipRegion, Orders.ShipPostalCode, Orders.ShipCountry, 
+SELECT Orders.OrderID, Orders.CustomerID, Orders.EmployeeID, Orders.OrderDate, Orders.RequiredDate,
+	Orders.ShippedDate, Orders.ShipVia, Orders.Freight, Orders.ShipName, Orders.ShipAddress, Orders.ShipCity,
+	Orders.ShipRegion, Orders.ShipPostalCode, Orders.ShipCountry,
 	Customers.CompanyName, Customers.Address, Customers.City, Customers.Region, Customers.PostalCode, Customers.Country
 FROM Customers INNER JOIN Orders ON Customers.CustomerID = Orders.CustomerID;
 
@@ -144,27 +144,27 @@ FROM Customers RIGHT JOIN Orders ON Customers.CustomerID = Orders.CustomerID
 WHERE Orders.OrderDate BETWEEN '19970101' And '19971231';
 
 CREATE VIEW public.Invoices AS
-SELECT Orders.ShipName, Orders.ShipAddress, Orders.ShipCity, Orders.ShipRegion, Orders.ShipPostalCode, 
-	Orders.ShipCountry, Orders.CustomerID, Customers.CompanyName AS CustomerName, Customers.Address, Customers.City, 
-	Customers.Region, Customers.PostalCode, Customers.Country, 
-	(FirstName || ' ' || LastName) AS Salesperson, 
-	Orders.OrderID, Orders.OrderDate, Orders.RequiredDate, Orders.ShippedDate, Shippers.CompanyName As ShipperName, 
-	order_details.ProductID, Products.ProductName, order_details.UnitPrice, order_details.Quantity, 
-	order_details.Discount, 
+SELECT Orders.ShipName, Orders.ShipAddress, Orders.ShipCity, Orders.ShipRegion, Orders.ShipPostalCode,
+	Orders.ShipCountry, Orders.CustomerID, Customers.CompanyName AS CustomerName, Customers.Address, Customers.City,
+	Customers.Region, Customers.PostalCode, Customers.Country,
+	(FirstName || ' ' || LastName) AS Salesperson,
+	Orders.OrderID, Orders.OrderDate, Orders.RequiredDate, Orders.ShippedDate, Shippers.CompanyName As ShipperName,
+	order_details.ProductID, Products.ProductName, order_details.UnitPrice, order_details.Quantity,
+	order_details.Discount,
 	(CAST((order_details.UnitPrice*Quantity*(1-Discount::numeric)/100) AS numeric(19,4))*100) AS ExtendedPrice, Orders.Freight
-FROM 	Shippers INNER JOIN 
-		(Products INNER JOIN 
+FROM 	Shippers INNER JOIN
+		(Products INNER JOIN
 			(
-				(Employees INNER JOIN 
-					(Customers INNER JOIN Orders ON Customers.CustomerID = Orders.CustomerID) 
-				ON Employees.EmployeeID = Orders.EmployeeID) 
-			INNER JOIN order_details ON Orders.OrderID = order_details.OrderID) 
-		ON Products.ProductID = order_details.ProductID) 
+				(Employees INNER JOIN
+					(Customers INNER JOIN Orders ON Customers.CustomerID = Orders.CustomerID)
+				ON Employees.EmployeeID = Orders.EmployeeID)
+			INNER JOIN order_details ON Orders.OrderID = order_details.OrderID)
+		ON Products.ProductID = order_details.ProductID)
 	ON Shippers.ShipperID = Orders.ShipVia;
 
 CREATE VIEW public.order_details_extended AS
-SELECT order_details.OrderID, order_details.ProductID, Products.ProductName, 
-	order_details.UnitPrice, order_details.Quantity, order_details.Discount, 
+SELECT order_details.OrderID, order_details.ProductID, Products.ProductName,
+	order_details.UnitPrice, order_details.Quantity, order_details.Discount,
 	(CAST((order_details.UnitPrice*Quantity*(1-Discount::numeric)/100) AS numeric(19,4))*100) AS ExtendedPrice
 FROM Products INNER JOIN order_details ON Products.ProductID = order_details.ProductID;
 
@@ -174,11 +174,11 @@ FROM order_details
 GROUP BY order_details.OrderID;
 
 CREATE VIEW public.product_sales_for_1997 AS
-SELECT Categories.CategoryName, Products.ProductName, 
+SELECT Categories.CategoryName, Products.ProductName,
 Sum(CAST((order_details.UnitPrice*Quantity*(1-Discount::numeric)/100) AS numeric(19,4))*100) AS ProductSales
-FROM (Categories INNER JOIN Products ON Categories.CategoryID = Products.CategoryID) 
-	INNER JOIN (Orders 
-		INNER JOIN order_details ON Orders.OrderID = order_details.OrderID) 
+FROM (Categories INNER JOIN Products ON Categories.CategoryID = Products.CategoryID)
+	INNER JOIN (Orders
+		INNER JOIN order_details ON Orders.OrderID = order_details.OrderID)
 	ON Products.ProductID = order_details.ProductID
 WHERE (((Orders.ShippedDate) Between '19970101' And '19971231'))
 GROUP BY Categories.CategoryName, Products.ProductName;
@@ -189,20 +189,20 @@ FROM product_sales_for_1997
 GROUP BY product_sales_for_1997.CategoryName;
 
 CREATE VIEW public.sales_by_category AS
-SELECT Categories.CategoryID, Categories.CategoryName, Products.ProductName, 
+SELECT Categories.CategoryID, Categories.CategoryName, Products.ProductName,
 	Sum(order_details_extended.ExtendedPrice) AS ProductSales
-FROM 	Categories INNER JOIN 
-		(Products INNER JOIN 
-			(Orders INNER JOIN order_details_extended ON Orders.OrderID = order_details_extended.OrderID) 
-		ON Products.ProductID = order_details_extended.ProductID) 
+FROM 	Categories INNER JOIN
+		(Products INNER JOIN
+			(Orders INNER JOIN order_details_extended ON Orders.OrderID = order_details_extended.OrderID)
+		ON Products.ProductID = order_details_extended.ProductID)
 	ON Categories.CategoryID = Products.CategoryID
 WHERE Orders.OrderDate BETWEEN '19970101' And '19971231'
 GROUP BY Categories.CategoryID, Categories.CategoryName, Products.ProductName;
 
 CREATE VIEW public.sales_totals_by_amount AS
 SELECT order_subtotals.Subtotal AS SaleAmount, Orders.OrderID, Customers.CompanyName, Orders.ShippedDate
-FROM 	Customers INNER JOIN 
-		(Orders INNER JOIN order_subtotals ON Orders.OrderID = order_subtotals.OrderID) 
+FROM 	Customers INNER JOIN
+		(Orders INNER JOIN order_subtotals ON Orders.OrderID = order_subtotals.OrderID)
 	ON Customers.CustomerID = Orders.CustomerID
 WHERE (order_subtotals.Subtotal >2500) AND (Orders.ShippedDate BETWEEN '19970101' And '19971231');
 

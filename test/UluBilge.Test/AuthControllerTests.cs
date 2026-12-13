@@ -13,6 +13,7 @@ namespace UluBilge.Test;
 [TestFixture]
 public sealed class AuthControllerTests
 {
+    private const HttpStatusCode RejectedAfterCommit = (HttpStatusCode)466;
     private ApiTestClient api = null!;
 
     [SetUp]
@@ -57,10 +58,10 @@ public sealed class AuthControllerTests
         try
         {
             Assert.That(concurrent.Count(response => response.StatusCode == HttpStatusCode.OK), Is.EqualTo(1));
-            Assert.That(concurrent.Count(response => response.StatusCode == HttpStatusCode.Unauthorized), Is.EqualTo(1));
+            Assert.That(concurrent.Count(response => response.StatusCode == RejectedAfterCommit), Is.EqualTo(1));
             var winner = (await concurrent.Single(response => response.IsSuccessStatusCode).Content.ReadFromJsonAsync<BaseResponse<LoginAsync.Result>>())!.Data;
             using var revoked = await api.Client.PostAsJsonAsync("/v1/Auth/RefreshToken", new { winner.RefreshToken });
-            Assert.That(revoked.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+            Assert.That(revoked.StatusCode, Is.EqualTo(RejectedAfterCommit));
         }
         finally
         {
@@ -68,7 +69,7 @@ public sealed class AuthControllerTests
         }
 
         using var replay = await api.Client.PostAsJsonAsync("/v1/Auth/RefreshToken", new { result.RefreshToken });
-        Assert.That(replay.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+        Assert.That(replay.StatusCode, Is.EqualTo(RejectedAfterCommit));
     }
 
     [Test]
@@ -124,11 +125,11 @@ public sealed class AuthControllerTests
     }
 
     [Test]
-    public async Task Refresh_UnknownToken_ReturnsUnauthorized()
+    public async Task Refresh_UnknownToken_ReturnsUnprocessableEntity()
     {
         var refreshToken = Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
         using var response = await api.Client.PostAsJsonAsync("/v1/Auth/RefreshToken", new { refreshToken });
-        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.UnprocessableEntity));
     }
 
     [TestCase(null)]

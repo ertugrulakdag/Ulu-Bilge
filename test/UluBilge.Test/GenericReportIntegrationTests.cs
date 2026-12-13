@@ -252,7 +252,7 @@ public sealed class GenericReportIntegrationTests
             Assert.That(report.IsTruncated, Is.False);
             Assert.That(report.Rows[0]["country"], Is.EqualTo("Germany"));
             Assert.That(report.Rows[0]["customercount"], Is.EqualTo(1));
-            Assert.That(report.Columns.Select(column => column.DataType), Is.EqualTo(new[] { "character varying", "bigint" }));
+            Assert.That(report.Columns.Select(column => column.DataType), Is.EqualTo(new[] { "character varying(40)", "bigint" }));
         });
         Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT u.Secret FROM public.Users u"));
         Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT 1 AS Value", version: new string('0', 64)));
