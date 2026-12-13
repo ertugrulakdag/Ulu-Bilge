@@ -10,7 +10,7 @@ using Dapper;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
-using Microsoft.Data.SqlClient;
+using Npgsql;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -36,8 +36,8 @@ namespace UluBilge.Test;
 [TestFixture, NonParallelizable]
 public sealed class GenericReportIntegrationTests
 {
-    private readonly string databaseName = "UluBilgeGenericTests_" + Guid.NewGuid().ToString("N");
-    private readonly GenericReportOptions options = new() { ExcludedTables = ["DBO.USERS", "dbo.HiddenCustomerView"], MaxRows = 250 };
+    private readonly string databaseName = "ulubilge_generic_tests_" + Guid.NewGuid().ToString("N");
+    private readonly GenericReportOptions options = new() { ExcludedTables = ["public.users", "public.hiddencustomerview", "public.excludedchild", "public.Ä"], MaxRows = 250 };
     private string masterConnectionString = null!;
     private DatabaseConnectionSettings settings = null!;
     private DatabaseSchemaProvider provider = null!;
@@ -46,77 +46,68 @@ public sealed class GenericReportIntegrationTests
     [OneTimeSetUp]
     public async Task CreateDatabase()
     {
-        var root = new DirectoryInfo(TestContext.CurrentContext.TestDirectory);
-        while (root is not null && !File.Exists(Path.Combine(root.FullName, "UluBilge.slnx"))) root = root.Parent;
-        var configuration = new ConfigurationBuilder()
-            .AddJsonFile(Path.Combine(root!.FullName, "src/UluBilge.Api/appsettings.json")).Build();
-        var connection = new SqlConnectionStringBuilder(Environment.GetEnvironmentVariable("ULUBILGE_TEST_CONNECTION")
-            ?? configuration.GetConnectionString("WriteConnection")) { Pooling = false, InitialCatalog = "master" };
+        var configuredConnection = Environment.GetEnvironmentVariable("ULUBILGE_TEST_CONNECTION");
+        if (string.IsNullOrWhiteSpace(configuredConnection))
+        {
+            Assert.Ignore("ULUBILGE_TEST_CONNECTION ile CREATEDB yetkili PostgreSQL test bağlantısı gereklidir.");
+            return;
+        }
+        var connection = new NpgsqlConnectionStringBuilder(configuredConnection) { Pooling = false, Database = "postgres" };
         masterConnectionString = connection.ConnectionString;
         ValidateDatabaseName();
-        await using (var master = new SqlConnection(masterConnectionString))
+        await using (var master = new NpgsqlConnection(masterConnectionString))
         {
             await master.OpenAsync();
-            await master.ExecuteAsync($"CREATE DATABASE [{databaseName}]");
+            await master.ExecuteAsync($"CREATE DATABASE \"{databaseName}\" ENCODING 'UTF8'");
             databaseCreated = true;
         }
-        connection.InitialCatalog = databaseName;
+        connection.Database = databaseName;
         settings = new DatabaseConnectionSettings(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["ConnectionStrings:ReadConnection"] = connection.ConnectionString,
             ["ConnectionStrings:WriteConnection"] = connection.ConnectionString
         }).Build());
         await ExecuteAsync("""
-            CREATE TABLE dbo.Users (Id int NOT NULL PRIMARY KEY, Secret nvarchar(50));
-            CREATE TABLE dbo.Customers (Id int NOT NULL PRIMARY KEY, Country nvarchar(40) NULL, UserId int NULL REFERENCES dbo.Users(Id));
-            CREATE TABLE dbo.Orders (CustomerId int NOT NULL REFERENCES dbo.Customers(Id), Id int NOT NULL,
-                Amount decimal(12,2) NOT NULL, PRIMARY KEY (CustomerId, Id));
-            CREATE TABLE dbo.Computed (Id int, Value AS Id + 1);
-            CREATE TABLE dbo.ClrTable (Id int, Location geography);
-            CREATE TABLE dbo.Documents (Id int NOT NULL, XmlValue xml, TextValue nvarchar(max), BinaryValue varbinary(max));
-            CREATE TABLE dbo.Numbers (Id int NOT NULL PRIMARY KEY);
-            CREATE TABLE dbo.CurrentRecords (Id int NOT NULL PRIMARY KEY,
-                ValidFrom datetime2 GENERATED ALWAYS AS ROW START HIDDEN NOT NULL,
-                ValidTo datetime2 GENERATED ALWAYS AS ROW END HIDDEN NOT NULL,
-                PERIOD FOR SYSTEM_TIME (ValidFrom, ValidTo))
-                WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.RecordHistory));
-            INSERT dbo.Users VALUES (1, N'secret');
-            INSERT dbo.Customers VALUES (1, N'Germany', 1), (2, N'France', NULL), (3, NULL, NULL);
-            INSERT dbo.Orders VALUES (1, 1, 12.50), (1, 2, 20.00), (2, 3, 5.00);
-            INSERT dbo.Documents VALUES (1, N'<value>ok</value>', REPLICATE(CAST(N'Ğ' AS nvarchar(max)), 10000), CAST(REPLICATE(CAST('x' AS varchar(max)), 10000) AS varbinary(max)));
-            WITH n AS (SELECT 1 AS Id UNION ALL SELECT Id + 1 FROM n WHERE Id < 100)
-            INSERT dbo.Numbers SELECT a.Id + b.Id * 100 FROM n a CROSS JOIN n b;
+            CREATE TABLE public.users (id int NOT NULL PRIMARY KEY, secret varchar(50));
+            CREATE TABLE public.customers (id int NOT NULL PRIMARY KEY, country varchar(40) NULL, userid int NULL REFERENCES public.users(id));
+            CREATE TABLE public.orders (customerid int NOT NULL REFERENCES public.customers(id), id int NOT NULL,
+                amount decimal(12,2) NOT NULL, PRIMARY KEY (customerid, id));
+            CREATE TABLE public.computed (id int, value int GENERATED ALWAYS AS (id + 1) STORED);
+            CREATE TYPE public.location AS (latitude double precision, longitude double precision);
+            CREATE TABLE public.customtypetable (id int, location public.location);
+            CREATE TABLE public.documents (id int NOT NULL, xmlvalue xml, textvalue text, binaryvalue bytea);
+            CREATE TABLE public.numbers (id int NOT NULL PRIMARY KEY);
+            CREATE TABLE public.currentrecords (id int NOT NULL PRIMARY KEY, validfrom timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE public."ä" (id int NOT NULL PRIMARY KEY);
+            CREATE TABLE public."Ä" (id int NOT NULL PRIMARY KEY, secret text);
+            INSERT INTO public."ä" VALUES (1);
+            INSERT INTO public."Ä" VALUES (2, 'case sensitive secret');
+            CREATE TABLE public.inheritedparent (id int NOT NULL, secret text);
+            CREATE TABLE public.excludedchild () INHERITS (public.inheritedparent);
+            INSERT INTO public.excludedchild VALUES (1, 'secret child data');
+            INSERT INTO public.users VALUES (1, 'secret');
+            INSERT INTO public.customers VALUES (1, 'Germany', 1), (2, 'France', NULL), (3, NULL, NULL);
+            INSERT INTO public.orders VALUES (1, 1, 12.50), (1, 2, 20.00), (2, 3, 5.00);
+            INSERT INTO public.documents VALUES (1, '<value>ok</value>', repeat('Ğ', 10000), convert_to(repeat('x', 10000), 'UTF8'));
+            INSERT INTO public.numbers SELECT generate_series(1, 10000);
+            CREATE VIEW public.customerview AS SELECT * FROM public.customers;
+            CREATE VIEW public.nestedcustomerview AS SELECT id, country FROM public.customerview;
+            CREATE VIEW public.unqualifiedcustomerview AS SELECT id, country FROM public.customers;
+            CREATE VIEW public.customersummary AS SELECT c.country, COUNT(*) AS customercount FROM public.customers c GROUP BY c.country;
+            CREATE VIEW public.constantview AS SELECT 1 AS value;
+            CREATE VIEW public.ctecustomerview AS WITH c AS (SELECT id, country FROM public.customers) SELECT id, country FROM c;
+            CREATE VIEW public.hiddencustomerview AS SELECT id, country FROM public.customers;
+            CREATE VIEW public.hiddennestedview AS SELECT * FROM public.hiddencustomerview;
+            CREATE VIEW public.userview AS SELECT id, secret FROM public.users;
+            CREATE VIEW public.nesteduserview AS SELECT * FROM public.userview;
+            CREATE VIEW public.computedview AS SELECT * FROM public.computed;
+            CREATE VIEW public.customtypeview AS SELECT id FROM public.customtypetable;
+            CREATE VIEW public.systemview AS SELECT relname FROM pg_catalog.pg_class;
+            CREATE VIEW public.sessionview AS SELECT current_user AS username;
+            CREATE FUNCTION public.reportfunction() RETURNS int LANGUAGE sql AS 'SELECT 42';
+            CREATE VIEW public.functionview AS SELECT public.reportfunction() AS value;
+            CREATE VIEW public.inheritedview AS SELECT id, secret FROM public.inheritedparent;
             """);
-        await ExecuteAsync("CREATE VIEW dbo.CustomerView AS SELECT * FROM dbo.Customers");
-        await ExecuteAsync("CREATE SYNONYM dbo.CustomerSynonym FOR dbo.Customers");
-        foreach (var sql in new[]
-        {
-            "CREATE VIEW dbo.NestedCustomerView AS SELECT Id, Country FROM dbo.CustomerView",
-            "CREATE VIEW dbo.UnqualifiedCustomerView AS SELECT Id, Country FROM Customers",
-            "CREATE VIEW dbo.CustomerSummary AS SELECT c.Country, COUNT(*) AS CustomerCount FROM dbo.Customers c GROUP BY c.Country",
-            "CREATE VIEW dbo.ConstantView AS SELECT 1 AS Value",
-            "CREATE VIEW dbo.BoundCustomerView WITH SCHEMABINDING AS SELECT c.Id, c.Country FROM dbo.Customers c",
-            "CREATE VIEW dbo.CteCustomerView AS WITH c AS (SELECT Id, Country FROM dbo.Customers) SELECT Id, Country FROM c",
-            "CREATE VIEW dbo.HiddenCustomerView AS SELECT Id, Country FROM dbo.Customers",
-            "CREATE VIEW dbo.HiddenNestedView AS SELECT * FROM dbo.HiddenCustomerView",
-            "CREATE VIEW dbo.UserView AS SELECT Id, Secret FROM dbo.Users",
-            "CREATE VIEW dbo.NestedUserView AS SELECT * FROM dbo.UserView",
-            "CREATE VIEW dbo.SynonymView AS SELECT * FROM dbo.CustomerSynonym",
-            "CREATE VIEW dbo.ComputedView AS SELECT * FROM dbo.Computed",
-            "CREATE VIEW dbo.ClrView AS SELECT Id FROM dbo.ClrTable",
-            "CREATE VIEW dbo.HistoryView AS SELECT Id FROM dbo.RecordHistory",
-            "CREATE VIEW dbo.CrossDatabaseView AS SELECT name FROM master.sys.databases",
-            "CREATE VIEW dbo.SystemView AS SELECT name FROM sys.tables",
-            "CREATE VIEW dbo.HintedView AS SELECT Id FROM dbo.Customers WITH (NOLOCK)",
-            "CREATE VIEW dbo.SessionView AS SELECT SUSER_SNAME() AS UserName",
-            "CREATE VIEW dbo.EncryptedView WITH ENCRYPTION AS SELECT Id FROM dbo.Customers",
-            "CREATE FUNCTION dbo.ReportFunction() RETURNS int AS BEGIN RETURN 42; END",
-            "CREATE VIEW dbo.FunctionView AS SELECT dbo.ReportFunction() AS Value",
-            "CREATE TABLE dbo.DroppedSource (Id int)",
-            "CREATE VIEW dbo.BrokenView AS SELECT Id FROM dbo.DroppedSource",
-            "DROP TABLE dbo.DroppedSource"
-        })
-            await ExecuteAsync(sql);
         provider = new DatabaseSchemaProvider(settings, options);
         await new DatabaseSchemaHostedService(provider, NullLogger<DatabaseSchemaHostedService>.Instance).StartAsync(default);
     }
@@ -127,9 +118,9 @@ public sealed class GenericReportIntegrationTests
         provider?.Dispose();
         if (!databaseCreated) return;
         ValidateDatabaseName();
-        await using var master = new SqlConnection(masterConnectionString);
+        await using var master = new NpgsqlConnection(masterConnectionString);
         await master.OpenAsync();
-        await master.ExecuteAsync($"ALTER DATABASE [{databaseName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{databaseName}]");
+        await master.ExecuteAsync($"DROP DATABASE \"{databaseName}\" WITH (FORCE)");
     }
 
     [Test]
@@ -137,76 +128,70 @@ public sealed class GenericReportIntegrationTests
     {
         var schema = DatabaseSchemaTool.GetDatabaseSchema(provider, options).Data.Schema;
         Assert.That(schema.Tables.Where(table => table.TableOrViewType == TableOrViewEnum.Table).Select(table => table.TableName),
-            Is.EquivalentTo(new[] { "Customers", "Orders", "Documents", "Numbers", "CurrentRecords" }));
+            Is.EquivalentTo(new[] { "customers", "orders", "documents", "numbers", "currentrecords", "ä" }));
         Assert.That(schema.Tables.Where(table => table.TableOrViewType == TableOrViewEnum.View).Select(table => table.TableName),
-            Is.EquivalentTo(new[] { "CustomerView", "NestedCustomerView", "UnqualifiedCustomerView", "CustomerSummary", "ConstantView", "BoundCustomerView", "CteCustomerView" }));
-        var orders = schema.Tables.Single(table => table.TableName == "Orders");
+            Is.EquivalentTo(new[] { "customerview", "nestedcustomerview", "unqualifiedcustomerview", "customersummary", "constantview", "ctecustomerview" }));
+        var orders = schema.Tables.Single(table => table.TableName == "orders");
         Assert.Multiple(() =>
         {
             Assert.That(schema.Version, Has.Length.EqualTo(64));
             Assert.That(orders.Columns.Take(2).Select(column => column.PrimaryKeyOrder), Is.EqualTo(new[] { 1, 2 }));
-            Assert.That(orders.ForeignKeys.Single().ReferencedTableName, Is.EqualTo("Customers"));
-            Assert.That(schema.Tables.Single(table => table.TableName == "Customers").ForeignKeys, Is.Empty);
-            Assert.That(schema.Tables.Single(table => table.TableName == "Customers").Columns.Single(column => column.Name == "Country").IsNullable, Is.True);
+            Assert.That(orders.ForeignKeys.Single().ReferencedTableName, Is.EqualTo("customers"));
+            Assert.That(schema.Tables.Single(table => table.TableName == "customers").ForeignKeys, Is.Empty);
+            Assert.That(schema.Tables.Single(table => table.TableName == "customers").Columns.Single(column => column.Name == "country").IsNullable, Is.True);
         });
         Assert.Throws<NotSupportedException>(() => ((IList<DatabaseTableSchema>)schema.Tables).Clear());
-        var view = schema.Tables.Single(table => table.TableName == "CustomerView");
-        Assert.That(view.Columns.Select(column => column.Name), Is.EqualTo(new[] { "Id", "Country", "UserId" }));
+        var view = schema.Tables.Single(table => table.TableName == "customerview");
+        Assert.That(view.Columns.Select(column => column.Name), Is.EqualTo(new[] { "id", "country", "userid" }));
         Assert.That(view.Columns.All(column => column.PrimaryKeyOrder is null), Is.True);
         Assert.That(view.ForeignKeys, Is.Empty);
         var json = JsonSerializer.SerializeToElement(schema, new JsonSerializerOptions(JsonSerializerDefaults.Web));
-        Assert.That(json.GetProperty("tables").EnumerateArray().Single(table => table.GetProperty("tableName").GetString() == "Customers").GetProperty("tableOrViewType").GetInt32(), Is.EqualTo(1));
-        Assert.That(json.GetProperty("tables").EnumerateArray().Single(table => table.GetProperty("tableName").GetString() == "CustomerView").GetProperty("tableOrViewType").GetInt32(), Is.EqualTo(2));
+        Assert.That(json.GetProperty("tables").EnumerateArray().Single(table => table.GetProperty("tableName").GetString() == "customers").GetProperty("tableOrViewType").GetInt32(), Is.EqualTo(1));
+        Assert.That(json.GetProperty("tables").EnumerateArray().Single(table => table.GetProperty("tableName").GetString() == "customerview").GetProperty("tableOrViewType").GetInt32(), Is.EqualTo(2));
     }
 
-    [TestCase("CustomerView")]
-    [TestCase("NestedCustomerView")]
-    [TestCase("UnqualifiedCustomerView")]
-    [TestCase("BoundCustomerView")]
-    [TestCase("CteCustomerView")]
+    [TestCase("customerview")]
+    [TestCase("nestedcustomerview")]
+    [TestCase("unqualifiedcustomerview")]
+    [TestCase("ctecustomerview")]
     public async Task AllowedViewsSupportParameterizedReportsAndJoins(string viewName)
     {
-        var report = await QueryAsync($"SELECT v.Country, SUM(o.Amount) AS Sales FROM dbo.{viewName} v INNER JOIN dbo.Orders o ON o.CustomerId = v.Id WHERE v.Country = @Country GROUP BY v.Country",
-            [Parameter("Country", GenericReportParameterType.String, "Germany")]);
-        Assert.That(report.Rows.Single()["Country"], Is.EqualTo("Germany"));
-        Assert.That(report.Rows.Single()["Sales"], Is.EqualTo(32.50m));
+        var report = await QueryAsync($"SELECT v.Country, SUM(o.Amount) AS Sales FROM public.{viewName} v INNER JOIN public.Orders o ON o.CustomerId = v.Id WHERE v.Country = @Country GROUP BY v.Country",
+            [Parameter("country", GenericReportParameterType.String, "Germany")]);
+        Assert.That(report.Rows.Single()["country"], Is.EqualTo("Germany"));
+        Assert.That(report.Rows.Single()["sales"], Is.EqualTo(32.50m));
     }
 
-    [TestCase("HiddenCustomerView")]
-    [TestCase("HiddenNestedView")]
-    [TestCase("UserView")]
-    [TestCase("NestedUserView")]
-    [TestCase("SynonymView")]
-    [TestCase("ComputedView")]
-    [TestCase("ClrView")]
-    [TestCase("HistoryView")]
-    [TestCase("CrossDatabaseView")]
-    [TestCase("SystemView")]
-    [TestCase("HintedView")]
-    [TestCase("SessionView")]
-    [TestCase("EncryptedView")]
-    [TestCase("FunctionView")]
-    [TestCase("BrokenView")]
+    [TestCase("hiddencustomerview")]
+    [TestCase("hiddennestedview")]
+    [TestCase("userview")]
+    [TestCase("nesteduserview")]
+    [TestCase("computedview")]
+    [TestCase("customtypeview")]
+    [TestCase("systemview")]
+    [TestCase("sessionview")]
+    [TestCase("functionview")]
+    [TestCase("inheritedview")]
     public void RejectsViewsThatBypassTheReportPolicy(string viewName) =>
-        Assert.ThrowsAsync<ValidationException>(() => QueryAsync($"SELECT * FROM dbo.{viewName}"));
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync($"SELECT * FROM public.{viewName}"));
 
     [Test]
     public async Task ViewDefinitionChangesVersionEvenWhenColumnsStayTheSame()
     {
-        await ExecuteAsync("CREATE VIEW dbo.VersionedView AS SELECT c.Id FROM dbo.Customers c WHERE c.Id > 1");
+        await ExecuteAsync("CREATE VIEW public.VersionedView AS SELECT c.Id FROM public.Customers c WHERE c.Id > 1");
         try
         {
             using var before = new DatabaseSchemaProvider(settings, options);
             await before.InitializeAsync();
-            await ExecuteAsync("ALTER VIEW dbo.VersionedView AS SELECT c.Id FROM dbo.Customers c WHERE c.Id > 2");
+            await ExecuteAsync("CREATE OR REPLACE VIEW public.VersionedView AS SELECT c.Id FROM public.Customers c WHERE c.Id > 2");
             using var after = new DatabaseSchemaProvider(settings, options);
             await after.InitializeAsync();
             Assert.That(after.Snapshot.Tables.Select(table => table.TableName), Is.EqualTo(before.Snapshot.Tables.Select(table => table.TableName)));
             Assert.That(after.Snapshot.Version, Is.Not.EqualTo(before.Snapshot.Version));
             await before.InitializeAsync();
-            Assert.That(before.Snapshot.Tables.Single(table => table.TableName == "VersionedView").TableOrViewType, Is.EqualTo(TableOrViewEnum.View));
+            Assert.That(before.Snapshot.Tables.Single(table => table.TableName == "versionedview").TableOrViewType, Is.EqualTo(TableOrViewEnum.View));
         }
-        finally { await ExecuteAsync("DROP VIEW dbo.VersionedView"); }
+        finally { await ExecuteAsync("DROP VIEW public.VersionedView"); }
     }
 
     [Test]
@@ -215,7 +200,7 @@ public sealed class GenericReportIntegrationTests
         using var first = new DatabaseSchemaProvider(settings, options);
         await first.InitializeAsync();
         var before = first.Snapshot;
-        await ExecuteAsync("CREATE TABLE dbo.NewMetadata (Id int NOT NULL)");
+        await ExecuteAsync("CREATE TABLE public.NewMetadata (Id int NOT NULL)");
         try
         {
             await first.InitializeAsync();
@@ -223,9 +208,9 @@ public sealed class GenericReportIntegrationTests
             using var restarted = new DatabaseSchemaProvider(settings, options);
             await restarted.InitializeAsync();
             Assert.That(restarted.Snapshot.Version, Is.Not.EqualTo(before.Version));
-            Assert.That(restarted.Snapshot.Tables.Select(table => table.TableName), Does.Contain("NewMetadata"));
+            Assert.That(restarted.Snapshot.Tables.Select(table => table.TableName), Does.Contain("newmetadata"));
         }
-        finally { await ExecuteAsync("DROP TABLE dbo.NewMetadata"); }
+        finally { await ExecuteAsync("DROP TABLE public.NewMetadata"); }
         using var identical = new DatabaseSchemaProvider(settings, options);
         await identical.InitializeAsync();
         Assert.That(identical.Snapshot.Version, Is.EqualTo(before.Version));
@@ -236,14 +221,14 @@ public sealed class GenericReportIntegrationTests
     {
         using var all = new DatabaseSchemaProvider(settings, new GenericReportOptions());
         await all.InitializeAsync();
-        Assert.That(all.Snapshot.Tables.Select(table => table.TableName), Does.Contain("Users"));
-        Assert.That(all.Snapshot.Tables.Select(table => table.TableName), Does.Contain("UserView").And.Contain("NestedUserView").And.Contain("HiddenCustomerView"));
+        Assert.That(all.Snapshot.Tables.Select(table => table.TableName), Does.Contain("users"));
+        Assert.That(all.Snapshot.Tables.Select(table => table.TableName), Does.Contain("userview").And.Contain("nesteduserview").And.Contain("hiddencustomerview"));
     }
 
     [Test]
     public void InitialLoadFailureStopsStartup()
     {
-        var invalid = new SqlConnectionStringBuilder(settings.ReadConnection) { InitialCatalog = databaseName + "_Missing" };
+        var invalid = new NpgsqlConnectionStringBuilder(settings.ReadConnection) { Database = databaseName + "_Missing" };
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["ConnectionStrings:ReadConnection"] = invalid.ConnectionString,
@@ -251,28 +236,28 @@ public sealed class GenericReportIntegrationTests
         }).Build();
         using var unavailable = new DatabaseSchemaProvider(new DatabaseConnectionSettings(configuration), options);
         var startup = new DatabaseSchemaHostedService(unavailable, NullLogger<DatabaseSchemaHostedService>.Instance);
-        Assert.ThrowsAsync<SqlException>(() => startup.StartAsync(default));
+        Assert.ThrowsAsync<PostgresException>(() => startup.StartAsync(default));
         Assert.Throws<InvalidOperationException>(() => _ = unavailable.Snapshot);
     }
 
     [Test]
     public async Task ParameterizedQueryRunsThroughExistingQueryDecorator()
     {
-        var report = await QueryAsync("SELECT c.Country AS Country, COUNT(*) AS CustomerCount FROM dbo.Customers c WHERE c.Country = @Country GROUP BY c.Country",
-            [Parameter("Country", GenericReportParameterType.String, "Germany")]);
+        var report = await QueryAsync("SELECT c.Country AS Country, COUNT(*) AS CustomerCount FROM public.Customers c WHERE c.Country = @Country GROUP BY c.Country",
+            [Parameter("country", GenericReportParameterType.String, "Germany")]);
         Assert.Multiple(() =>
         {
             Assert.That(report.SVersion, Is.EqualTo(provider.Snapshot.Version));
             Assert.That(report.ReturnedRowCount, Is.EqualTo(1));
             Assert.That(report.IsTruncated, Is.False);
-            Assert.That(report.Rows[0]["Country"], Is.EqualTo("Germany"));
-            Assert.That(report.Rows[0]["CustomerCount"], Is.EqualTo(1));
-            Assert.That(report.Columns.Select(column => column.DataType), Is.EqualTo(new[] { "nvarchar", "int" }));
+            Assert.That(report.Rows[0]["country"], Is.EqualTo("Germany"));
+            Assert.That(report.Rows[0]["customercount"], Is.EqualTo(1));
+            Assert.That(report.Columns.Select(column => column.DataType), Is.EqualTo(new[] { "character varying", "bigint" }));
         });
-        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT u.Secret FROM dbo.Users u"));
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT u.Secret FROM public.Users u"));
         Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT 1 AS Value", version: new string('0', 64)));
-        var injectedValue = await QueryAsync("SELECT c.Id FROM dbo.Customers c WHERE c.Country = @Country",
-            [Parameter("Country", GenericReportParameterType.String, "Germany'; DROP TABLE dbo.Customers;--")]);
+        var injectedValue = await QueryAsync("SELECT c.Id FROM public.Customers c WHERE c.Country = @Country",
+            [Parameter("country", GenericReportParameterType.String, "Germany'; DROP TABLE public.customers;--")]);
         Assert.That(injectedValue.Rows, Is.Empty);
     }
 
@@ -290,57 +275,146 @@ public sealed class GenericReportIntegrationTests
     {
         var value = type is GenericReportParameterType.Int32 or GenericReportParameterType.Int64 or GenericReportParameterType.Decimal
             or GenericReportParameterType.Double or GenericReportParameterType.Boolean ? JsonDocument.Parse(text).RootElement.Clone() : JsonSerializer.SerializeToElement(text);
-        var report = await QueryAsync("SELECT @Value AS Value", [new() { Name = "Value", Type = type, Value = value }]);
-        Assert.That(report.Rows[0]["Value"], Is.Not.Null);
-        var empty = await QueryAsync("SELECT @Value AS Value", [Parameter("Value", type, null)]);
-        Assert.That(empty.Rows[0]["Value"], Is.Null);
+        var report = await QueryAsync("SELECT @Value AS Value", [new() { Name = "value", Type = type, Value = value }]);
+        Assert.That(report.Rows[0]["value"], Is.Not.Null);
+        var empty = await QueryAsync("SELECT @Value AS Value", [Parameter("value", type, null)]);
+        Assert.That(empty.Rows[0]["value"], Is.Null);
+    }
+
+    [Test]
+    public async Task PostgreSqlDateTimeParametersAndResultsPreserveTheirMeaning()
+    {
+        var date = await QueryAsync("SELECT @Date AS value", [Parameter("Date", GenericReportParameterType.Date, "2026-11-01")]);
+        Assert.That(date.Rows[0]["value"], Is.EqualTo(new DateOnly(2026, 11, 1)));
+        var timestamp = await QueryAsync("SELECT @Timestamp AS value", [Parameter("Timestamp", GenericReportParameterType.DateTime, "2026-11-01T12:30:00")]);
+        Assert.That(timestamp.Rows[0]["value"], Is.EqualTo(new DateTime(2026, 11, 1, 12, 30, 0, DateTimeKind.Unspecified)));
+        Assert.That(((DateTime)timestamp.Rows[0]["value"]!).Kind, Is.EqualTo(DateTimeKind.Unspecified));
+        var instant = await QueryAsync("SELECT @Instant AS value", [Parameter("Instant", GenericReportParameterType.DateTimeOffset, "2026-11-01T12:30:00+03:00")]);
+        Assert.That(instant.Rows[0]["value"], Is.EqualTo(new DateTime(2026, 11, 1, 9, 30, 0, DateTimeKind.Utc)));
+        Assert.That(((DateTime)instant.Rows[0]["value"]!).Kind, Is.EqualTo(DateTimeKind.Utc));
+        var time = await QueryAsync("SELECT CAST('12:30:00' AS time) AS value");
+        Assert.That(time.Rows[0]["value"], Is.EqualTo(new TimeOnly(12, 30)));
+    }
+
+    [Test]
+    public async Task QueryTransactionsAreReadOnlyEvenForDatabaseOwner()
+    {
+        var work = new UnitOfWork(settings, NullLogger<UnitOfWork>.Instance);
+        var failure = Assert.ThrowsAsync<PostgresException>(() => work.ExecuteQueryAsync(async ct =>
+            await work.Connection.ExecuteAsync(new CommandDefinition("INSERT INTO public.customers(id, country) VALUES (99, 'should fail')",
+                transaction: work.Transaction, cancellationToken: ct))));
+        Assert.That(failure!.SqlState, Is.EqualTo(PostgresErrorCodes.ReadOnlySqlTransaction));
+        await work.ExecuteQueryAsync(async ct =>
+        {
+            var count = await work.Connection.QuerySingleAsync<long>(new CommandDefinition("SELECT COUNT(*) FROM public.customers WHERE id = 99",
+                transaction: work.Transaction, cancellationToken: ct));
+            Assert.That(count, Is.Zero);
+            return count;
+        });
+    }
+
+    [Test]
+    public async Task ReportFunctionsCannotBeShadowedByPublicSchemaFunctions()
+    {
+        await ExecuteAsync("CREATE FUNCTION public.lower(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''shadowed''::text'");
+        try
+        {
+            var report = await QueryAsync("SELECT lower(@Value) AS value", [Parameter("Value", GenericReportParameterType.String, "GERMANY")]);
+            Assert.That(report.Rows[0]["value"], Is.EqualTo("germany"));
+            Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT public.lower(@Value) AS value",
+                [Parameter("Value", GenericReportParameterType.String, "GERMANY")]));
+        }
+        finally { await ExecuteAsync("DROP FUNCTION public.lower(text)"); }
+    }
+
+    [Test]
+    public void InheritedParentsCannotExposeAnExcludedChild()
+    {
+        Assert.That(provider.Snapshot.Tables.Select(table => table.TableName), Does.Not.Contain("inheritedparent").And.Not.Contain("inheritedview").And.Not.Contain("excludedchild"));
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT secret FROM public.inheritedparent"));
+    }
+
+    [Test]
+    public async Task Utf8UnquotedIdentifierFoldingCannotAccessDifferentCaseExcludedTable()
+    {
+        var allowed = await QueryAsync("SELECT id FROM public.ä");
+        Assert.That(allowed.Rows[0]["id"], Is.EqualTo(1));
+        Assert.That(provider.Snapshot.Tables.Select(table => table.TableName), Does.Contain("ä").And.Not.Contain("Ä"));
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT id FROM public.Ä"));
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT id FROM public.\"Ä\""));
+    }
+
+    [Test]
+    public void NestedCteNamesCannotAuthorizeOuterSystemCatalogReferences()
+    {
+        const string query = "SELECT relname FROM pg_class WHERE EXISTS (WITH pg_class AS (SELECT c.id FROM public.customers c) SELECT 1 FROM pg_class)";
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync(query));
+    }
+
+    [TestCase("NaN", "double precision")]
+    [TestCase("Infinity", "double precision")]
+    [TestCase("-Infinity", "double precision")]
+    [TestCase("NaN", "real")]
+    [TestCase("Infinity", "real")]
+    [TestCase("NaN", "numeric")]
+    public async Task NonFinitePostgreSqlValuesRequireExplicitTextConversion(string value, string dataType)
+    {
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync($"SELECT CAST('{value}' AS {dataType}) AS value"));
+        var text = await QueryAsync($"SELECT CAST(CAST('{value}' AS {dataType}) AS text) AS value");
+        Assert.That(text.Rows[0]["value"], Is.EqualTo(value));
+    }
+
+    [Test]
+    public void UnsupportedPostgreSqlMonthIntervalsReturnValidationError()
+    {
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT CAST('1 month' AS interval) AS value"));
     }
 
     [Test]
     public void RejectsInvalidParametersAndResultColumns()
     {
-        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT @Value AS Value", [Parameter("Value", GenericReportParameterType.String, new string('x', 4001))]));
-        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT @Value AS Value", [Parameter("Value", GenericReportParameterType.Int32, "bad")]));
-        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT @Value AS Value", [Parameter("Value", GenericReportParameterType.Date, "01/11/2026")]));
-        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT @Value AS Value", [Parameter("Value", GenericReportParameterType.String, "a"), Parameter("@value", GenericReportParameterType.String, "b")]));
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT @Value AS Value", [Parameter("value", GenericReportParameterType.String, new string('x', 4001))]));
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT @Value AS Value", [Parameter("value", GenericReportParameterType.Int32, "bad")]));
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT @Value AS Value", [Parameter("value", GenericReportParameterType.Date, "01/11/2026")]));
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT @Value AS Value", [Parameter("value", GenericReportParameterType.String, "a"), Parameter("@value", GenericReportParameterType.String, "b")]));
         Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT 1 AS Value", Enumerable.Range(0, 101).Select(i => Parameter("P" + i, GenericReportParameterType.Int32, i)).ToArray()));
         Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT 1 AS Value, 2 AS value"));
         Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT 1 + 1"));
         Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT " + string.Join(",", Enumerable.Range(0, 129).Select(i => $"1 AS C{i}"))));
-        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT d.XmlValue FROM dbo.Documents d"));
+        Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT d.XmlValue FROM public.Documents d"));
         Assert.ThrowsAsync<ValidationException>(() => QueryAsync("SELECT 1 AS Value", maxRows: options.MaxRows + 1));
     }
 
     [Test]
     public async Task RowAndByteLimitsReturnWholeRowsAndTruncationFlag()
     {
-        var exact = await QueryAsync("SELECT c.Id FROM dbo.Customers c ORDER BY c.Id", maxRows: 3);
-        var limited = await QueryAsync("SELECT c.Id FROM dbo.Customers c ORDER BY c.Id", maxRows: 2);
-        var defaults = await QueryAsync("SELECT n.Id FROM dbo.Numbers n ORDER BY n.Id");
+        var exact = await QueryAsync("SELECT c.Id FROM public.Customers c ORDER BY c.Id", maxRows: 3);
+        var limited = await QueryAsync("SELECT c.Id FROM public.Customers c ORDER BY c.Id", maxRows: 2);
+        var defaults = await QueryAsync("SELECT n.Id FROM public.Numbers n ORDER BY n.Id");
         Assert.That(exact.IsTruncated, Is.False);
         Assert.That(limited.ReturnedRowCount, Is.EqualTo(2));
         Assert.That(limited.IsTruncated, Is.True);
         Assert.That(defaults.ReturnedRowCount, Is.EqualTo(200));
         Assert.That(defaults.IsTruncated, Is.True);
-        var smallDefault = await QueryAsync("SELECT c.Id FROM dbo.Customers c", limits: new GenericReportOptions { MaxRows = 2 });
+        var smallDefault = await QueryAsync("SELECT c.Id FROM public.Customers c", limits: new GenericReportOptions { MaxRows = 2 });
         Assert.That(smallDefault.ReturnedRowCount, Is.EqualTo(2));
         Assert.That(smallDefault.IsTruncated, Is.True);
         var tiny = new GenericReportOptions { MaxResultBytes = 1024 };
-        foreach (var column in new[] { "TextValue", "BinaryValue" })
+        foreach (var column in new[] { "textvalue", "binaryvalue" })
         {
-            var large = await QueryAsync($"SELECT d.{column} FROM dbo.Documents d", limits: tiny);
+            var large = await QueryAsync($"SELECT d.{column} FROM public.Documents d", limits: tiny);
             Assert.That(large.IsTruncated, Is.True);
             Assert.That(large.Rows, Is.Empty);
             Assert.That(JsonSerializer.SerializeToUtf8Bytes(large).Length, Is.LessThanOrEqualTo(tiny.MaxResultBytes));
         }
-        var xml = await QueryAsync("SELECT CAST(d.XmlValue AS nvarchar(max)) AS XmlText FROM dbo.Documents d");
-        Assert.That(xml.Rows[0]["XmlText"], Is.EqualTo("<value>ok</value>"));
+        var xml = await QueryAsync("SELECT CAST(d.XmlValue AS text) AS XmlText FROM public.Documents d");
+        Assert.That(xml.Rows[0]["xmltext"], Is.EqualTo("<value>ok</value>"));
     }
 
     [Test]
     public async Task SqlExecutionHonorsTotalTimeoutAndRequestCancellation()
     {
-        const string expensive = "SELECT SUM(CONVERT(bigint, a.Id) + b.Id + c.Id) AS Total FROM dbo.Numbers a CROSS JOIN dbo.Numbers b CROSS JOIN dbo.Numbers c";
+        const string expensive = "SELECT SUM(CAST(a.Id AS bigint) + b.Id + c.Id) AS Total FROM public.Numbers a CROSS JOIN public.Numbers b CROSS JOIN public.Numbers c";
         var clock = Stopwatch.StartNew();
         var timeout = Assert.ThrowsAsync<ValidationException>(() => QueryAsync(expensive, limits: new GenericReportOptions { TimeoutSeconds = 1 }));
         Assert.That(timeout!.Message, Does.Contain("süre sınırını"));
@@ -392,15 +466,15 @@ public sealed class GenericReportIntegrationTests
         client.BaseAddress = new Uri(serverUrl);
         var arguments = new
         {
-            sql = "SELECT c.Country AS Country FROM dbo.CustomerView c WHERE c.Country = @Country",
+            sql = "SELECT c.Country AS Country FROM public.CustomerView c WHERE c.Country = @Country",
             sVersion = provider.Snapshot.Version,
-            parameters = new[] { new { name = "Country", type = "String", value = "Germany" } }, maxRows = 100
+            parameters = new[] { new { name = "country", type = "String", value = "Germany" } }, maxRows = 100
         };
         client.DefaultRequestHeaders.Authorization = new("Bearer", Token(false, "Report"));
         using var httpResponse = await client.PostAsJsonAsync("/v1/Report/GetGenericReport", arguments);
         Assert.That(httpResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK));
         var httpData = (await httpResponse.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("data");
-        Assert.That(httpData.GetProperty("rows")[0].GetProperty("Country").GetString(), Is.EqualTo("Germany"));
+        Assert.That(httpData.GetProperty("rows")[0].GetProperty("country").GetString(), Is.EqualTo("Germany"));
         Assert.That(httpData.GetProperty("sVersion").GetString(), Is.EqualTo(provider.Snapshot.Version));
         using var get = await client.GetAsync("/v1/Report/GetGenericReport");
         Assert.That(get.StatusCode, Is.EqualTo(HttpStatusCode.MethodNotAllowed));
@@ -418,7 +492,7 @@ public sealed class GenericReportIntegrationTests
         Assert.That(schemaData.GetProperty("schema").GetProperty("version").GetString(), Is.EqualTo(provider.Snapshot.Version));
         Assert.That(schemaData.GetProperty("maxRows").GetInt32(), Is.EqualTo(options.MaxRows));
         Assert.That(schemaData.GetProperty("schema").GetProperty("tables").EnumerateArray()
-            .Single(table => table.GetProperty("tableName").GetString() == "CustomerView").GetProperty("tableOrViewType").GetInt32(), Is.EqualTo(2));
+            .Single(table => table.GetProperty("tableName").GetString() == "customerview").GetProperty("tableOrViewType").GetInt32(), Is.EqualTo(2));
         var reportCall = await McpAsync("tools/call", new { name = "get_generic_report", arguments });
         var reportData = reportCall.GetProperty("result").GetProperty("structuredContent").GetProperty("data");
         Assert.That(reportData.GetRawText(), Is.EqualTo(httpData.GetRawText()));
@@ -469,7 +543,7 @@ public sealed class GenericReportIntegrationTests
 
     private async Task ExecuteAsync(string sql)
     {
-        await using var connection = new SqlConnection(settings.ReadConnection);
+        await using var connection = new NpgsqlConnection(settings.ReadConnection);
         await connection.OpenAsync();
         await connection.ExecuteAsync(sql);
     }
@@ -479,7 +553,7 @@ public sealed class GenericReportIntegrationTests
 
     private void ValidateDatabaseName()
     {
-        if (!Regex.IsMatch(databaseName, "^UluBilgeGenericTests_[a-f0-9]{32}$", RegexOptions.CultureInvariant))
+        if (!Regex.IsMatch(databaseName, "^ulubilge_generic_tests_[a-f0-9]{32}$", RegexOptions.CultureInvariant))
             throw new InvalidOperationException("Unexpected test database name.");
     }
 }

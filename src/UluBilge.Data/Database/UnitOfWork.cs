@@ -45,7 +45,11 @@ namespace UluBilge.Data.Database
                 {
                     await using var readTransaction = await connection.BeginTransactionAsync(cancellationToken);
                     _transaction = readTransaction;
-                    await using var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, readTransaction);
+                    await using var readOnly = new NpgsqlCommand("""
+                        SET TRANSACTION READ ONLY;
+                        SET LOCAL search_path TO pg_catalog;
+                        SET LOCAL standard_conforming_strings = on;
+                        """, connection, readTransaction);
                     await readOnly.ExecuteNonQueryAsync(cancellationToken);
                     var queryResult = await action(cancellationToken);
                     await readTransaction.RollbackAsync(CancellationToken.None);

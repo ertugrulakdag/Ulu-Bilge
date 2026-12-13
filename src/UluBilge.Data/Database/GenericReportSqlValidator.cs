@@ -1,7 +1,12 @@
-using Microsoft.SqlServer.TransactSql.ScriptDom;
+using System.Collections;
 using System.Collections.Concurrent;
 using System.ComponentModel.DataAnnotations;
 using System.Reflection;
+using System.Text;
+using SqlParser;
+using SqlParser.Ast;
+using SqlParser.Dialects;
+using DataType = SqlParser.Ast.DataType;
 using UluBilge.Core.Models;
 using UluBilge.Data.Abstract;
 
@@ -14,271 +19,340 @@ namespace UluBilge.Data.Database
         private const int MaximumDepth = 128;
         private static readonly ConcurrentDictionary<Type, PropertyInfo[]> ChildProperties = new();
 
-        // Tanınmayan düğümler reddedilir: yeni SQL sözdizimi kendiliğinden yetki kazanmaz.
+        // Her düğüm açıkça izin alır; yeni ayrıştırıcı yapıları kendiliğinden yetki kazanmaz.
         private static readonly HashSet<string> AllowedNodes = new(StringComparer.Ordinal)
         {
-            "TSqlScript", "TSqlBatch", "SelectStatement", "WithCtesAndXmlNamespaces", "CommonTableExpression",
-            "QuerySpecification", "QueryParenthesisExpression", "BinaryQueryExpression", "FromClause",
-            "NamedTableReference", "QualifiedJoin", "UnqualifiedJoin", "JoinParenthesisTableReference",
-            "QueryDerivedTable", "InlineDerivedTable", "RowValue", "SelectScalarExpression", "SelectStarExpression",
-            "WhereClause", "HavingClause", "GroupByClause", "ExpressionGroupingSpecification",
-            "CompositeGroupingSpecification", "CubeGroupingSpecification", "RollupGroupingSpecification",
-            "GrandTotalGroupingSpecification", "GroupingSetsGroupingSpecification", "OrderByClause",
-            "ExpressionWithSortOrder", "OffsetClause", "TopRowFilter", "WindowClause", "WindowDefinition",
-            "OverClause", "WithinGroupClause", "WindowFrameClause", "WindowFrameDelimiter",
-            "Identifier", "IdentifierOrValueExpression", "MultiPartIdentifier", "SchemaObjectName",
-            "ColumnReferenceExpression", "VariableReference", "IntegerLiteral", "NumericLiteral", "RealLiteral",
-            "MoneyLiteral", "StringLiteral", "NullLiteral", "BinaryLiteral", "MaxLiteral",
-            "UnaryExpression", "BinaryExpression", "ParenthesisExpression", "ScalarSubquery", "FunctionCall",
-            "CastCall", "ConvertCall", "TryCastCall", "TryConvertCall", "CoalesceExpression", "NullIfExpression",
-            "IIfCall", "LeftFunctionCall", "RightFunctionCall", "AtTimeZoneCall", "ParameterlessCall",
-            "SearchedCaseExpression", "SearchedWhenClause", "SimpleCaseExpression", "SimpleWhenClause",
-            "SqlDataTypeReference", "BooleanBinaryExpression", "BooleanComparisonExpression",
-            "BooleanParenthesisExpression", "BooleanNotExpression", "BooleanIsNullExpression",
-            "BooleanTernaryExpression", "InPredicate", "LikePredicate", "ExistsPredicate",
-            "SubqueryComparisonPredicate", "DistinctPredicate", "IdentifierLiteral"
+            "Statement+Select", "Query", "Select", "SetExpression+SelectExpression", "SetExpression+QueryExpression",
+            "SetExpression+SetOperation", "SetExpression+ValuesExpression", "Values",
+            "With", "CommonTableExpression", "Ident", "ObjectName", "TableAlias", "TableWithJoins",
+            "TableFactor+Table", "TableFactor+Derived", "TableFactor+NestedJoin",
+            "Join", "JoinOperator+Inner", "JoinOperator+LeftOuter", "JoinOperator+RightOuter",
+            "JoinOperator+FullOuter", "JoinOperator+CrossJoin", "JoinConstraint+On",
+            "JoinConstraint+Using", "JoinConstraint+Natural", "JoinConstraint+None",
+            "SelectItem+UnnamedExpression", "SelectItem+ExpressionWithAlias", "SelectItem+Wildcard",
+            "SelectItem+QualifiedWildcard", "WildcardAdditionalOptions",
+            "DistinctFilter+Distinct", "DistinctFilter+On", "GroupByExpression+Expressions",
+            "OrderBy", "OrderByExpression", "Offset", "Fetch",
+            "NamedWindowDefinition", "NamedWindowExpression+NamedWindow", "NamedWindowExpression+NamedWindowSpec",
+            "WindowType+WindowSpecType", "WindowType+NamedWindow", "WindowSpec", "WindowFrame",
+            "WindowFrameBound+CurrentRow", "WindowFrameBound+Preceding", "WindowFrameBound+Following",
+            "Expression+Identifier", "Expression+CompoundIdentifier", "Expression+Wildcard",
+            "Expression+QualifiedWildcard", "Expression+LiteralValue", "Expression+Nested",
+            "Expression+BinaryOp", "Expression+UnaryOp", "Expression+Between", "Expression+Case",
+            "Expression+Cast", "Expression+TypedString", "Expression+Exists", "Expression+Subquery",
+            "Expression+InList", "Expression+InSubquery", "Expression+Like", "Expression+ILike",
+            "Expression+SimilarTo", "Expression+IsDistinctFrom", "Expression+IsNotDistinctFrom",
+            "Expression+IsNull", "Expression+IsNotNull", "Expression+IsTrue", "Expression+IsNotTrue",
+            "Expression+IsFalse", "Expression+IsNotFalse", "Expression+IsUnknown", "Expression+IsNotUnknown",
+            "Expression+Function", "Expression+Extract", "Expression+Interval", "Expression+AtTimeZone",
+            "Expression+Substring", "Expression+Position", "Expression+Trim", "Expression+Overlay",
+            "Expression+Ceil", "Expression+Floor", "Expression+Tuple", "Expression+GroupingSets",
+            "Expression+Cube", "Expression+Rollup", "Expression+AnyOp", "Expression+AllOp",
+            "FunctionArguments+None", "FunctionArguments+List", "FunctionArgumentList",
+            "FunctionArg+Unnamed", "FunctionArgExpression+FunctionExpression", "FunctionArgExpression+Wildcard",
+            "FunctionArgExpression+QualifiedWildcard", "FunctionArgumentClause+OrderBy",
+            "Value+Number", "Value+Boolean", "Value+Null", "Value+SingleQuotedString", "Value+Placeholder",
+            "CharacterLength+IntegerLength", "ExactNumberInfo+None", "ExactNumberInfo+Precision",
+            "ExactNumberInfo+PrecisionAndScale"
         };
 
-        private static readonly HashSet<string> AllowedFunctions = new(StringComparer.OrdinalIgnoreCase)
+        private static readonly HashSet<string> AllowedFunctions = new(StringComparer.Ordinal)
         {
-            "COUNT", "COUNT_BIG", "SUM", "AVG", "MIN", "MAX", "STDEV", "STDEVP", "VAR", "VARP",
-            "APPROX_COUNT_DISTINCT", "STRING_AGG", "GROUPING", "GROUPING_ID",
-            "DATEADD", "DATEDIFF", "DATEDIFF_BIG", "DATEPART", "DATENAME", "YEAR", "MONTH", "DAY",
-            "EOMONTH", "DATEFROMPARTS", "DATETIMEFROMPARTS", "DATETIME2FROMPARTS", "DATETIMEOFFSETFROMPARTS",
-            "TIMEFROMPARTS", "SMALLDATETIMEFROMPARTS", "GETDATE", "GETUTCDATE", "SYSDATETIME",
-            "SYSUTCDATETIME", "SYSDATETIMEOFFSET", "DATETRUNC", "DATE_BUCKET",
-            "ABS", "CEILING", "FLOOR", "ROUND", "POWER", "SQRT", "SIGN", "EXP", "LOG", "LOG10",
-            "SQUARE", "PI", "SIN", "COS", "TAN", "ATAN", "ATN2", "ACOS", "ASIN", "COT", "DEGREES", "RADIANS",
-            "CONCAT", "CONCAT_WS", "LEFT", "RIGHT", "SUBSTRING", "LEN", "DATALENGTH", "TRIM", "LTRIM", "RTRIM",
-            "UPPER", "LOWER", "REPLACE", "TRANSLATE", "STUFF", "CHARINDEX", "PATINDEX", "REVERSE",
-            "ISNULL", "NULLIF", "COALESCE", "IIF", "CHOOSE",
-            "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE",
-            "CUME_DIST", "PERCENT_RANK", "PERCENTILE_CONT", "PERCENTILE_DISC",
-            "JSON_VALUE", "JSON_QUERY", "JSON_PATH_EXISTS", "ISJSON", "STRING_ESCAPE"
+            "count", "sum", "avg", "min", "max", "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp",
+            "string_agg", "bool_and", "bool_or", "every", "grouping",
+            "date_part", "date_trunc", "date_bin", "make_date", "make_timestamp", "make_timestamptz",
+            "age", "to_char", "to_date", "to_timestamp", "now", "current_date", "current_time",
+            "current_timestamp", "localtime", "localtimestamp",
+            "abs", "ceil", "ceiling", "floor", "round", "trunc", "power", "sqrt", "sign", "exp", "ln", "log", "log10",
+            "pi", "sin", "cos", "tan", "atan", "atan2", "acos", "asin", "cot", "degrees", "radians", "mod",
+            "concat", "concat_ws", "left", "right", "substring", "substr", "length", "char_length", "character_length",
+            "octet_length", "bit_length", "trim", "btrim", "ltrim", "rtrim", "upper", "lower", "replace", "translate",
+            "strpos", "reverse", "split_part", "lpad", "rpad", "repeat", "nullif", "coalesce", "greatest", "least",
+            "row_number", "rank", "dense_rank", "ntile", "lag", "lead", "first_value", "last_value", "nth_value",
+            "cume_dist", "percent_rank", "percentile_cont", "percentile_disc"
+        };
+
+        private static readonly HashSet<string> AllowedDataTypes = new(StringComparer.Ordinal)
+        {
+            "BigInt", "SmallInt", "Int", "Integer", "Int2", "Int4", "Int8", "Numeric", "Decimal", "Dec",
+            "Real", "Float", "Float4", "Float8", "Double", "DoublePrecision", "Bool", "Boolean",
+            "Char", "Character", "CharacterVarying", "CharVarying", "Varchar", "Text", "Bytea",
+            "Date", "Time", "Timestamp", "Interval", "Uuid", "Json", "JsonB"
+        };
+
+        private static readonly HashSet<string> AllowedTypeAliases = new(StringComparer.Ordinal)
+        {
+            "bool", "bpchar", "int2", "int4", "int8", "float4", "float8", "timestamptz", "timetz",
+            "uuid", "bytea", "json", "jsonb", "money"
+        };
+
+        private static readonly HashSet<string> AllowedBinaryOperators = new(StringComparer.Ordinal)
+        {
+            "Plus", "Minus", "Multiply", "Divide", "Modulo", "StringConcat", "Gt", "Lt", "GtEq", "LtEq", "Eq", "NotEq",
+            "And", "Or", "BitwiseOr", "BitwiseAnd", "PGBitwiseXor", "PGBitwiseShiftLeft", "PGBitwiseShiftRight", "PGExp",
+            "PGRegexMatch", "PGRegexIMatch", "PGRegexNotMatch", "PGRegexNotIMatch",
+            "PGLikeMatch", "PGILikeMatch", "PGNotLikeMatch", "PGNotILikeMatch", "PGStartsWith",
+            "Arrow", "LongArrow", "HashArrow", "HashLongArrow"
+        };
+
+        private static readonly HashSet<string> SystemColumns = new(StringComparer.Ordinal)
+        {
+            "tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"
+        };
+
+        private static readonly HashSet<string> SessionIdentifiers = new(StringComparer.Ordinal)
+        {
+            "current_role", "current_schema", "current_catalog", "current_user", "session_user", "user"
         };
 
         public void Validate(string sql, IReadOnlyCollection<string> parameterNames, DatabaseSchemaSnapshot schema)
         {
             ArgumentNullException.ThrowIfNull(schema);
-            ParseAndValidate(sql, parameterNames, schema);
+            ParseAndValidate(sql, parameterNames, schema.Tables.Select(table => (table.SchemaName, table.TableName)).ToHashSet(), false);
         }
 
-        // Yalnızca metadata ile kimliği çözülmüş ve izinli olduğu kanıtlanmış kaynaklar gönderilir.
+        // Kaynakların kimliği pg_depend üzerinden çözülür; tanım pg_get_viewdef ile SELECT olarak alınır.
         internal static void ValidateViewDefinition(string definition, bool usesQuotedIdentifiers, IReadOnlyList<(string SchemaName, string TableName)> sources)
-        {
-            new GenericReportSqlValidator().ParseAndValidate(definition, [], null, sources, usesQuotedIdentifiers);
-        }
+            => ParseAndValidate(definition, [], sources.ToHashSet(), true);
 
-        private void ParseAndValidate(string sql, IReadOnlyCollection<string> parameterNames, DatabaseSchemaSnapshot? schema,
-            IReadOnlyList<(string SchemaName, string TableName)>? viewSources = null, bool usesQuotedIdentifiers = true)
+        private static void ParseAndValidate(string sql, IReadOnlyCollection<string> parameterNames,
+            HashSet<(string SchemaName, string TableName)> allowedTables, bool viewDefinition)
         {
             ArgumentNullException.ThrowIfNull(parameterNames);
             if (string.IsNullOrWhiteSpace(sql) || sql.Length > MaximumSqlLength)
-            {
                 throw new ValidationException($"SQL boş olamaz ve en fazla {MaximumSqlLength} karakter olabilir.");
-            }
 
-            var suppliedParameters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var supplied = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var name in parameterNames)
-            {
-                if (!IsParameterName(name) || !suppliedParameters.Add(name))
-                {
+                if (!IsParameterName(name) || !supplied.Add(name))
                     throw new ValidationException("SQL parametre adları @ ile başlamalı, benzersiz olmalı ve yalnızca harf, rakam veya alt çizgi içermelidir.");
-                }
+
+            var placeholders = new Dictionary<string, string>(StringComparer.Ordinal);
+            var normalizedSql = NormalizeParameters(sql, placeholders);
+            Statement.Select statement;
+            try
+            {
+                var statements = new SqlQueryParser().Parse(normalizedSql, new PostgreSqlDialect(),
+                    new ParserOptions { RecursionLimit = MaximumDepth });
+                if (statements.Count != 1 || statements[0] is not Statement.Select select)
+                    throw new ValidationException("Generic rapor yalnızca tek bir PostgreSQL SELECT sorgusu veya SELECT ile biten CTE içerebilir.");
+                statement = select;
+            }
+            catch (Exception exception) when (exception is ParserException or TokenizeException)
+            {
+                throw new ValidationException("SQL PostgreSQL sözdizimiyle ayrıştırılamadı veya karmaşıklık sınırını aşıyor.");
             }
 
-            var parser = new TSql160Parser(initialQuotedIdentifiers: usesQuotedIdentifiers);
-            using var reader = new StringReader(sql);
-            var tokens = parser.GetTokenStream(reader, out var tokenErrors);
-            if (tokenErrors.Count > 0 || tokens.Count > MaximumNodeCount)
-            {
-                throw new ValidationException("SQL ayrıştırılamadı veya izin verilen karmaşıklık sınırını aşıyor.");
-            }
-            var parenthesisDepth = 0;
-            var caseDepth = 0;
-            var unaryDepth = 0;
-            foreach (var token in tokens)
-            {
-                if (string.IsNullOrWhiteSpace(token.Text) || token.Text.StartsWith("--", StringComparison.Ordinal) || token.Text.StartsWith("/*", StringComparison.Ordinal))
-                {
-                    continue;
-                }
-                if (token.TokenType == TSqlTokenType.LeftParenthesis && ++parenthesisDepth > MaximumDepth)
-                {
-                    throw new ValidationException("SQL sorgusu izin verilen iç içe ifade sınırını aşıyor.");
-                }
-                if (token.TokenType == TSqlTokenType.RightParenthesis)
-                {
-                    parenthesisDepth--;
-                }
-                if (token.TokenType == TSqlTokenType.Case && ++caseDepth > MaximumDepth)
-                {
-                    throw new ValidationException("SQL sorgusu izin verilen CASE derinliğini aşıyor.");
-                }
-                if (token.TokenType == TSqlTokenType.End)
-                {
-                    caseDepth--;
-                }
-                if (token.TokenType == TSqlTokenType.Not || token.Text is "+" or "-" or "~")
-                {
-                    if (++unaryDepth > MaximumDepth)
-                        throw new ValidationException("SQL sorgusu izin verilen işleç derinliğini aşıyor.");
-                }
-                else
-                {
-                    unaryDepth = 0;
-                }
-            }
-            var fragment = parser.Parse(tokens, out var errors);
-            if (errors.Count > 0)
-            {
-                throw new ValidationException($"SQL ayrıştırılamadı. Satır: {errors[0].Line}, sütun: {errors[0].Column}.");
-            }
-
-            if (fragment is not TSqlScript script || script.Batches.Count != 1 || script.TrailingGoCount != 0 || script.Batches[0].Statements.Count != 1)
-            {
-                throw new ValidationException("Generic rapor yalnızca tek bir SELECT sorgusu veya SELECT ile biten CTE içerebilir.");
-            }
-
-            var select = script.Batches[0].Statements[0] switch
-            {
-                SelectStatement statement when viewSources is null => statement,
-                ViewStatementBody view when viewSources is not null => view.SelectStatement,
-                _ => throw new ValidationException("Generic rapor yalnızca tek bir SELECT sorgusu veya SELECT ile biten CTE içerebilir.")
-            };
-            var allowedTables = schema?.Tables.Select(table => (table.SchemaName, table.TableName))
-                .ToHashSet(new TableNameComparer());
-            var commonTables = (select.WithCtesAndXmlNamespaces?.CommonTableExpressions ?? [])
-                .Select(cte => cte.ExpressionName.Value).ToHashSet(StringComparer.Ordinal);
-            var referencedParameters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var nodeCount = 0;
-            Visit(select, 0);
-
-            if (!suppliedParameters.SetEquals(referencedParameters))
-            {
+            Visit(statement, 0, new HashSet<string>(StringComparer.Ordinal));
+            if (!supplied.SetEquals(referenced))
                 throw new ValidationException("SQL içinde kullanılan parametrelerle gönderilen parametreler birebir eşleşmelidir.");
-            }
 
-            void Visit(TSqlFragment node, int depth)
+            void Visit(object? node, int depth, HashSet<string> ctes)
             {
+                if (node is null || node is string || node.GetType().IsValueType) return;
                 if (depth > MaximumDepth || ++nodeCount > MaximumNodeCount)
-                {
                     throw new ValidationException("SQL sorgusu izin verilen karmaşıklık sınırını aşıyor.");
-                }
-
-                if (!AllowedNodes.Contains(node.GetType().Name))
+                if (node is IEnumerable items)
                 {
-                    throw new ValidationException($"Generic raporda desteklenmeyen SQL yapısı: {node.GetType().Name}.");
-                }
-
-                switch (node)
-                {
-                    case SelectStatement statement when statement.Into is not null || statement.On is not null || statement.OptimizerHints.Count > 0 || statement.ComputeClauses.Count > 0:
-                        {
-                            throw new ValidationException("SELECT INTO, dosya grubu, COMPUTE ve sorgu ipuçları raporlarda kullanılamaz.");
-                        }
-                    case WithCtesAndXmlNamespaces with when with.XmlNamespaces is not null || with.ChangeTrackingContext is not null:
-                        {
-                            throw new ValidationException("XML ad alanları ve değişiklik izleme bağlamı raporlarda kullanılamaz.");
-                        }
-                    case NamedTableReference table:
-                        {
-                            ValidateTable(table);
-                            break;
-                        }
-                    case TableReferenceWithAlias table when table.ForPath:
-                        {
-                            throw new ValidationException("Graf yol başvuruları raporlarda kullanılamaz.");
-                        }
-                    case QualifiedJoin join when join.JoinHint != JoinHint.None:
-                        {
-                            throw new ValidationException("JOIN ipuçları raporlarda kullanılamaz.");
-                        }
-                    case FunctionCall function when function.CallTarget is not null || !AllowedFunctions.Contains(function.FunctionName.Value):
-                        {
-                            throw new ValidationException("Sorgu yalnızca raporlama için izin verilen yerleşik SQL fonksiyonlarını kullanabilir.");
-                        }
-                    case ParameterlessCall call when call.ParameterlessCallType.ToString() is not ("CurrentTimestamp" or "CurrentDate"):
-                        {
-                            throw new ValidationException("Oturum ve kullanıcı bilgisi fonksiyonları raporlarda kullanılamaz.");
-                        }
-                    case VariableReference variable:
-                        {
-                            if (!suppliedParameters.Contains(variable.Name))
-                            {
-                                throw new ValidationException("Sorguda tanımlanmamış SQL parametresi kullanılıyor.");
-                            }
-                            referencedParameters.Add(variable.Name);
-                            break;
-                        }
-                    case ColumnReferenceExpression column when column.MultiPartIdentifier?.Identifiers.Count > 2 || column.ColumnType is not (ColumnType.Regular or ColumnType.Wildcard):
-                        {
-                            throw new ValidationException("Sütunlar adlarıyla veya tablo takma adıyla belirtilmelidir; özel sütunlar kullanılamaz.");
-                        }
-                    case SelectStarExpression star when star.Qualifier?.Identifiers.Count > 1:
-                        {
-                            throw new ValidationException("Yıldız sütun seçimi yalnızca tablo takma adıyla kullanılabilir.");
-                        }
-                }
-
-                // ScriptTokenStream gibi metadata koleksiyonlarını değil, bütün AST çocuklarını dolaş.
-                foreach (var property in ChildProperties.GetOrAdd(node.GetType(), FindChildProperties))
-                {
-                    var value = property.GetValue(node);
-                    if (value is TSqlFragment child)
-                    {
-                        Visit(child, depth + 1);
-                    }
-                    else if (value is IEnumerable<TSqlFragment> children)
-                    {
-                        foreach (var item in children)
-                        {
-                            Visit(item, depth + 1);
-                        }
-                    }
-                }
-            }
-
-            void ValidateTable(NamedTableReference table)
-            {
-                if (table.TableHints.Count > 0 || table.TableSampleClause is not null || table.TemporalClause is not null || table.ForPath)
-                {
-                    throw new ValidationException("Tablo ipuçları, örnekleme, zamansal sorgular ve graf yolları raporlarda kullanılamaz.");
-                }
-
-                var names = table.SchemaObject.Identifiers;
-                if (names.Count == 1 && commonTables.Contains(names[0].Value))
-                {
+                    foreach (var item in items) Visit(item, depth + 1, ctes);
                     return;
                 }
 
-                var allowed = viewSources is null
-                    ? names.Count == 2 && allowedTables!.Contains((names[0].Value, names[1].Value))
-                    : names.Count is 1 or 2 && viewSources.Any(source =>
-                        StringComparer.OrdinalIgnoreCase.Equals(source.TableName, names[^1].Value)
-                        && (names.Count == 1 || StringComparer.OrdinalIgnoreCase.Equals(source.SchemaName, names[0].Value)));
-                if (!allowed)
+                var type = node.GetType();
+                var name = type.FullName?.Replace("SqlParser.Ast.", "", StringComparison.Ordinal) ?? "";
+                if (node is DataType dataType)
                 {
-                    throw new ValidationException("Sorgu yalnızca get_database_schema sonucundaki izinli tablo ve view'leri schema.Nesne biçiminde kullanabilir.");
+                    if (dataType is DataType.Custom custom)
+                    {
+                        if (custom.Name.Values.Count != 1 || !AllowedTypeAliases.Contains(Name(custom.Name.Values[0])))
+                            Reject("Özel veya sistem nesnelerine erişen veri tipleri kullanılamaz.");
+                    }
+                    else if (!AllowedDataTypes.Contains(type.Name))
+                        Reject("Bu PostgreSQL veri tipi raporlarda kullanılamaz.");
                 }
+                else if (node is DateTimeField)
+                {
+                    if (node is DateTimeField.Custom) Reject("Özel tarih alanları kullanılamaz.");
+                }
+                else if (!AllowedNodes.Contains(name))
+                    Reject($"Generic raporda desteklenmeyen SQL yapısı: {name}.");
+
+                switch (node)
+                {
+                    case Query query:
+                    {
+                        if (query.Locks?.Count > 0 || query.ForClause is not null || query.Settings?.Count > 0
+                            || query.FormatClause is not null || query.LimitBy?.Count > 0)
+                            Reject("Kilitleme, oturum ayarları ve rapor dışı sorgu uzantıları kullanılamaz.");
+                        var scope = new HashSet<string>(ctes, StringComparer.Ordinal);
+                        if (query.With is { } with)
+                        {
+                            if (with.Recursive) Reject("Recursive CTE raporlarda desteklenmez.");
+                            foreach (var cte in with.CteTables)
+                            {
+                                if (cte.From is not null) Reject("Bu CTE uzantısı raporlarda kullanılamaz.");
+                                Visit(cte.Alias, depth + 1, scope);
+                                Visit(cte.Query, depth + 1, scope);
+                                if (!scope.Add(Name(cte.Alias.Name))) Reject("CTE adları benzersiz olmalıdır.");
+                            }
+                        }
+                        foreach (var property in Properties(type))
+                            if (property.Name != nameof(Query.With)) Visit(property.GetValue(node), depth + 1, scope);
+                        return;
+                    }
+                    case SqlParser.Ast.Select select when select.Into is not null || select.Top is not null
+                        || select.LateralViews?.Count > 0 || select.PreWhere is not null || select.ClusterBy?.Count > 0
+                        || select.DistributeBy?.Count > 0 || select.SortBy?.Count > 0 || select.QualifyBy is not null
+                        || select.ValueTableMode is not null || select.ConnectBy is not null:
+                        Reject("SELECT INTO, TOP ve PostgreSQL raporlarında desteklenmeyen uzantılar kullanılamaz.");
+                        break;
+                    case TableFactor.Table table:
+                    {
+                        if (table.Args is not null || table.WithHints?.Count > 0 || table.Version is not null
+                            || table.Partitions?.Count > 0 || table.WithOrdinality)
+                            Reject("Tablo fonksiyonları, ipuçları ve özel tablo uzantıları kullanılamaz.");
+                        var names = table.Name.Values.Select(Name).ToArray();
+                        var allowed = names.Length == 1 && ctes.Contains(names[0])
+                            || names.Length == 2 && allowedTables.Contains((names[0], names[1]))
+                            || viewDefinition && names.Length == 1 && allowedTables.Any(source => source.TableName == names[0]);
+                        if (!allowed)
+                            Reject("Sorgu yalnızca get_database_schema sonucundaki izinli tablo ve view'leri schema.nesne biçiminde kullanabilir.");
+                        break;
+                    }
+                    case Expression.Function function:
+                        if (function.Name.Values.Count != 1 || !AllowedFunctions.Contains(Name(function.Name.Values[0])))
+                            Reject("Sorgu yalnızca raporlama için izin verilen yerleşik PostgreSQL fonksiyonlarını kullanabilir.");
+                        break;
+                    case Expression.BinaryOp binary when !AllowedBinaryOperators.Contains(binary.Op.ToString()) || binary.PgOptions?.Count > 0:
+                        Reject("Özel PostgreSQL işleçleri raporlarda kullanılamaz.");
+                        break;
+                    case Expression.UnaryOp unary when unary.Op.ToString() is not ("Plus" or "Minus" or "Not" or "PGBitwiseNot"):
+                        Reject("Bu PostgreSQL tekli işleci raporlarda kullanılamaz.");
+                        break;
+                    case Expression.Cast cast when cast.Kind.ToString() is not ("Cast" or "DoubleColon") || cast.Format is not null:
+                        Reject("Yalnızca standart PostgreSQL CAST ifadeleri kullanılabilir.");
+                        break;
+                    case Expression.Identifier identifier when SystemColumns.Contains(Name(identifier.Ident)) || SessionIdentifiers.Contains(Name(identifier.Ident)):
+                        Reject("Sistem sütunları ve oturum bilgileri raporlarda kullanılamaz.");
+                        break;
+                    case Expression.CompoundIdentifier column when column.Idents.Count > 2 || SystemColumns.Contains(Name(column.Idents[^1])):
+                        Reject("Sütunları adlarıyla veya tablo takma adıyla belirtin; sistem sütunları kullanılamaz.");
+                        break;
+                    case Value.Placeholder placeholder:
+                        if (!placeholders.TryGetValue(placeholder.Value, out var parameter) || !supplied.Contains(parameter))
+                            Reject("Sorguda tanımlanmamış SQL parametresi kullanılıyor.");
+                        referenced.Add(parameter!);
+                        break;
+                    case WildcardAdditionalOptions wildcard when Properties(type).Any(property => property.GetValue(wildcard) is not null):
+                        Reject("Özel yıldız sütun seçimi uzantıları raporlarda kullanılamaz.");
+                        break;
+                    case OrderBy order when order.Interpolate is not null:
+                        Reject("Sıralama interpolasyonu raporlarda kullanılamaz.");
+                        break;
+                    case Fetch fetch when fetch.Percent:
+                        Reject("Yüzde ile satır sınırı raporlarda kullanılamaz.");
+                        break;
+                    case Ident identifier when identifier.QuoteStyle is not (null or '"'):
+                        Reject("PostgreSQL nesne adlarında yalnızca çift tırnak kullanılabilir.");
+                        break;
+                }
+                foreach (var property in Properties(type))
+                    Visit(property.GetValue(node), depth + 1, ctes);
             }
         }
 
-        private static PropertyInfo[] FindChildProperties(Type type) => type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
-            .Where(property => property.CanRead && property.GetIndexParameters().Length == 0
-                && (typeof(TSqlFragment).IsAssignableFrom(property.PropertyType)
-                    || property.PropertyType.GetInterfaces().Append(property.PropertyType).Any(candidate => candidate.IsGenericType
-                        && candidate.GetGenericTypeDefinition() == typeof(IEnumerable<>)
-                        && typeof(TSqlFragment).IsAssignableFrom(candidate.GetGenericArguments()[0]))))
-            .ToArray();
+        private static PropertyInfo[] Properties(Type type) => ChildProperties.GetOrAdd(type, static type =>
+            type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(property => property.CanRead && property.GetIndexParameters().Length == 0).ToArray());
 
-        private static bool IsParameterName(string? name) => name is { Length: >= 2 and <= 129 } && name[0] == '@' && (char.IsAsciiLetter(name[1]) || name[1] == '_') && name.AsSpan(2).IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") < 0;
+        private static string Name(Ident identifier) => identifier.QuoteStyle is null
+            ? string.Create(identifier.Value.Length, identifier.Value, static (destination, value) =>
+            {
+                for (var index = 0; index < value.Length; index++)
+                    destination[index] = value[index] is >= 'A' and <= 'Z' ? (char)(value[index] + ('a' - 'A')) : value[index];
+            })
+            : identifier.Value;
 
-        private sealed class TableNameComparer : IEqualityComparer<(string Schema, string Table)>
+        // Npgsql'nin @ad parametreleri PostgreSQL'de @ tekli işleciyle çakışır.
+        // Yalnızca sorgu kodundaki parametreleri parser için $n yap; çalıştırılan SQL değiştirilmez.
+        private static string NormalizeParameters(string sql, Dictionary<string, string> parameters)
         {
-            public bool Equals((string Schema, string Table) x, (string Schema, string Table) y) => StringComparer.Ordinal.Equals(x.Schema, y.Schema) && StringComparer.Ordinal.Equals(x.Table, y.Table);
-
-            public int GetHashCode((string Schema, string Table) obj) => HashCode.Combine(StringComparer.Ordinal.GetHashCode(obj.Schema), StringComparer.Ordinal.GetHashCode(obj.Table));
+            var output = new StringBuilder(sql.Length);
+            var depth = 0;
+            for (var index = 0; index < sql.Length;)
+            {
+                var start = index;
+                var character = sql[index];
+                if (character is '\'' or '"')
+                {
+                    var quote = character;
+                    index++;
+                    var closed = false;
+                    while (index < sql.Length)
+                    {
+                        if (sql[index] == '\\')
+                            Reject("Ters eğik çizgili SQL sabitleri desteklenmez; değerleri parametreyle gönderin.");
+                        if (sql[index++] != quote) continue;
+                        if (index < sql.Length && sql[index] == quote) { index++; continue; }
+                        closed = true;
+                        break;
+                    }
+                    if (!closed) Reject("SQL sabiti veya nesne adı kapatılmamış.");
+                }
+                else if (character == '-' && index + 1 < sql.Length && sql[index + 1] == '-')
+                {
+                    index += 2;
+                    while (index < sql.Length && sql[index] is not ('\r' or '\n')) index++;
+                }
+                else if (character == '/' && index + 1 < sql.Length && sql[index + 1] == '*')
+                {
+                    index += 2;
+                    var comments = 1;
+                    while (index < sql.Length && comments > 0)
+                    {
+                        if (index + 1 < sql.Length && sql[index] == '/' && sql[index + 1] == '*')
+                        {
+                            if (++comments > MaximumDepth) Reject("SQL yorumları çok derin.");
+                            index += 2;
+                        }
+                        else if (index + 1 < sql.Length && sql[index] == '*' && sql[index + 1] == '/') { comments--; index += 2; }
+                        else index++;
+                    }
+                    if (comments != 0) Reject("SQL yorumu kapatılmamış.");
+                }
+                else if (character == '$')
+                {
+                    // Dolarlı ve kaçışlı sabitler yerine parametreler kullanılır; yerel $n parametreleri kabul edilmez.
+                    Reject("PostgreSQL $ sabitleri ve konumsal parametreler yerine @ad parametrelerini kullanın.");
+                }
+                else if (character == '@' && index + 1 < sql.Length && (char.IsAsciiLetter(sql[index + 1]) || sql[index + 1] == '_'))
+                {
+                    index += 2;
+                    while (index < sql.Length && (char.IsAsciiLetterOrDigit(sql[index]) || sql[index] == '_')) index++;
+                    var name = sql[start..index];
+                    if (!IsParameterName(name)) Reject("SQL parametre adı geçersiz.");
+                    var placeholder = "$" + (parameters.Count + 1);
+                    parameters.Add(placeholder, name);
+                    output.Append(placeholder);
+                    continue;
+                }
+                else
+                {
+                    if (character == '(' && ++depth > MaximumDepth) Reject("SQL sorgusu çok derin.");
+                    if (character == ')') depth--;
+                    index++;
+                }
+                output.Append(sql, start, index - start);
+            }
+            return output.ToString();
         }
+
+        private static bool IsParameterName(string? name) => name is { Length: >= 2 and <= 129 } && name[0] == '@'
+            && (char.IsAsciiLetter(name[1]) || name[1] == '_')
+            && name.AsSpan(2).IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") < 0;
+
+        private static void Reject(string message) => throw new ValidationException(message);
     }
 }

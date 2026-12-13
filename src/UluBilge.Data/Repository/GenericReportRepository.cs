@@ -95,7 +95,7 @@ namespace UluBilge.Data.Repository
                 for (var ordinal = 0; ordinal < reader.FieldCount; ordinal++)
                 {
                     var name = reader.GetName(ordinal);
-                    if (string.IsNullOrWhiteSpace(name) || !columnNames.Add(name))
+                    if (string.IsNullOrWhiteSpace(name) || name == "?column?" || !columnNames.Add(name))
                     {
                         throw new ValidationException("Her sonuç sütununa benzersiz bir ad veya AS takma adı verin.");
                     }
@@ -159,6 +159,11 @@ namespace UluBilge.Data.Repository
                         {
                             throw new ValidationException("Raporun desteklenmeyen sütun tipini CAST ile metin veya sayıya dönüştürün.");
                         }
+                        if (value is double doubleValue && !double.IsFinite(doubleValue)
+                            || value is float floatValue && !float.IsFinite(floatValue))
+                        {
+                            throw new ValidationException("NaN ve sonsuz sayıları SQL'de filtreleyin veya CAST(... AS text) ile metne dönüştürün.");
+                        }
                         var valueBytes = JsonSerializer.SerializeToUtf8Bytes(value).Length;
                         if (valueBytes > remainingBytes)
                         {
@@ -217,6 +222,10 @@ namespace UluBilge.Data.Repository
             catch (OverflowException)
             {
                 throw new ValidationException("Sayısal değer desteklenen aralığı aşıyor. SQL'de uygun bir CAST kullanın.");
+            }
+            catch (InvalidCastException)
+            {
+                throw new ValidationException("Raporun desteklenmeyen sütun tipini CAST ile metin veya sayıya dönüştürün.");
             }
         }
 
